@@ -1,0 +1,9 @@
+# Mailer development contract
+
+Candidate core, not yet accepted for production or Git-backed consumption. One composition operation: `createMailer(ports)` from the package root. All methods run on a trusted server; never expose the ports to a browser. See exported Ports, Store, Instruction and Result types. No Nuxt dependency.
+
+Host supplies trusted caller resolution, action/resource decisions, effective eligibility (including suppression, quota, sender/content approval, privacy and compulsory audit), UTC milliseconds, unique IDs, durable storage and a transport. The store MUST atomically enforce tenant/idempotency uniqueness, reject mismatched replay, and compare-and-swap each revision together with its outbox event. Store reads must return isolated snapshots. Transport must classify retryable only for definitive non-submission; any ambiguity is unknown. Reconciliation must authenticate and correlate evidence. Payload references are opaque; provider resolves only approved content. Never log raw content or addresses.
+
+Methods: submitMail(ctx, instruction), getDispatch(ctx,id), cancelPendingDispatch(ctx,id,revision), dispatchPending(ctx,id,revision), reconcileAttempt(ctx,id,revision). Responses are minimised status summaries. Provider acceptance is not delivery. An interrupted attempting state remains blocked; recovery of interrupted attempts requires further implementation. No blind resend. Policy/port failures reject or propagate; no open relay. No direct mode or GUI in this candidate.
+
+This is an initial core: actual durable adapter, authenticated provider callbacks, SMTP, route administration, evidence history, retention, readiness and packaged distribution remain outstanding. Source export is development-only and must be replaced with reproducible compiled distribution before consumer acceptance.
