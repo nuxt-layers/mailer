@@ -16,8 +16,8 @@ export async function composeMailer<E>(options: Composition<E>) {
       ('mode' in options.transport ? options.transport.mode !== 'synthetic-desktop' : options.transport.synthetic !== true)) {
     throw new MailerError('MAIL_SYNTHETIC_ONLY')
   }
-  const store = await createPostgresStore(options.database)
-  const transport = 'mode' in options.transport ? createSmtpTransport(options.transport) : options.transport
+  const store = await createPostgresStore(options.database,options.now)
+  const transport = 'mode' in options.transport ? createSmtpTransport(options.transport,options.now) : options.transport
   const service = createMailerCore({ ...options, store, id: randomUUID,
     submit: (route, dispatch) => transport.submit(route, dispatch),
     reconcile: dispatch => transport.reconcile(dispatch) })

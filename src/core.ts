@@ -2,7 +2,7 @@ export type State = 'queued' | 'attempting' | 'provider-accepted' | 'provider-re
 export interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
 export interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
 export type DeliveryMode = 'durable' | 'direct'
-export interface Dispatch { deliveryMode: DeliveryMode; retentionUntil: number; risk: Risk; limits: Limits; id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
+export interface Dispatch { deliveryMode: DeliveryMode; approvedUntil: number; retentionUntil: number; risk: Risk; limits: Limits; id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
 export type EvidenceKind = 'provider-accepted' | 'provider-rejected' | 'reported-delivered' | 'bounced' | 'complained'
 export interface VerifiedProviderEvidence {
   tenantId: string; dispatchId: string; route: string; attempt: number
@@ -19,7 +19,7 @@ export interface Event {
   state: State; at: number; attempt: number; route?: string; policyVersion?: string
   evidence?: ProviderEvidence; schemaVersion: 1
 }
-export type Result = { kind: 'accepted'; reference: string } | { kind: 'rejected' | 'retryable' | 'unknown' }
+export type Result = { kind: 'accepted'; reference: string } | { kind: 'rejected' | 'retryable' | 'unknown' | 'blocked' }
 export type ControlKind = 'route' | 'recipient'
 export interface ControlState { revision: number; blocked: boolean }
 export interface ControlAssertion { tenantId: string; subjectId: string; action: string; resource: string; reason: string; expectedRevision: number; at: number }
@@ -41,7 +41,7 @@ export interface Store {
   getHold(tenant: string, id: string): Promise<HoldStatus>
   changeHold(tenant: string, id: string, expected: number, held: boolean, assertion: ControlAssertion): Promise<HoldStatus>
   retentionDue(tenant: string, now: number, limit: number): Promise<Dispatch[]>
-  erase(tenant: string, id: string, expected: number, now: number, early: boolean, assertion: ControlAssertion): Promise<RetentionResult>
+  erase(tenant: string, id: string, expected: number, now: number, early: boolean, assertion: ControlAssertion, validUntil: number): Promise<RetentionResult>
   rotateKeys(tenant: string, limit: number): Promise<{ rotated: number; remaining: boolean }>
   circuit(tenant: string, route: string): Promise<CircuitStatus>
   pruneQuota(tenant: string, now: number): Promise<number>
@@ -180,7 +180,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
     }
     const a = await capture(c,early?'mailer.erase':'mailer.retention',id,revision,reason)
     if (decision.validUntil <= now()) return {state:'blocked',id}
-    return ports.store.erase(c.tenantId,id,revision,now(),early,a)
+    return ports.store.erase(c.tenantId,id,revision,now(),early,a,decision.validUntil)
   }
   async function admit(ctx: E, input: Instruction, deliveryMode: DeliveryMode) {
       const i = validate(input)
@@ -197,7 +197,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
       if (p.approvedUntil <= now() || i.expiresAt <= now()) reject('MAIL_BLOCKED')
       const retentionUntil = i.expiresAt + p.retentionMs
       if (!Number.isSafeInteger(retentionUntil) || i.expiresAt > now()+366*86400000) reject('MAIL_INVALID')
-      const d: Dispatch = { deliveryMode, retentionUntil, risk:p.risk, limits:p.limits, id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
+      const d: Dispatch = { deliveryMode, approvedUntil:p.approvedUntil, retentionUntil, risk:p.risk, limits:p.limits, id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
       if (!token(d.id)) reject('MAIL_INVALID_ID')
       return summary(await ports.store.insert(d, event(d)))
   }
@@ -220,13 +220,14 @@ export function createMailerCore<E>(ports: Ports<E>) {
       if (p.approvedUntil <= now()) reject('MAIL_BLOCKED')
       if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
       if (d.attempts >= p.maxAttempts) return summary(await move(d, { state: 'retry-exhausted' }))
-      const a = await move(d, { state: 'attempting', route: p.route, risk, limits:p.limits, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
+      const a = await move(d, { state: 'attempting', route: p.route, risk, approvedUntil:p.approvedUntil, limits:p.limits, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
       if (a.instruction.expiresAt <= now()) return summary(await move(a, { state: 'expired' }))
       if (p.approvedUntil <= now()) return summary(await move(a, { state: 'policy-blocked' }))
       let result: Result
       try { result = await ports.submit(p.route, a) } catch { result = { kind: 'unknown' } }
       if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(a, { state: 'provider-accepted', providerRef: result.reference }))
       if (result?.kind === 'rejected') return summary(await move(a, { state: 'provider-rejected' }))
+      if (result?.kind === 'blocked') return summary(await move(a, { state: 'policy-blocked' }))
       if (result?.kind === 'retryable') {
         const nextAt = now() + Math.min(86400000, p.backoffMs * 2 ** (a.attempts - 1))
         return summary(await move(a, { state: mode==='direct' || a.attempts >= p.maxAttempts ? 'retry-exhausted' : nextAt >= a.instruction.expiresAt ? 'expired' : 'retryable', nextAt }))

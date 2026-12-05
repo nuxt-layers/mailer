@@ -37,7 +37,7 @@ async function boundedJson(response: Response): Promise<unknown> {
     return JSON.parse(Buffer.concat(parts).toString('utf8'))
   } finally { await reader.cancel().catch(()=>{}); reader.releaseLock() }
 }
-export function createSmtpTransport(o: SmtpOptions) {
+export function createSmtpTransport(o: SmtpOptions, now: () => number) {
   const synthetic = o.mode === 'synthetic-desktop'
   if (!o.route || !/^[a-zA-Z0-9.-]+$/.test(o.host) || !Number.isInteger(o.port) || o.port < 1 || o.port > 65535 ||
       (synthetic ? o.port !== 1025 || !['127.0.0.1','mailpit'].includes(o.host) || !!o.auth || process.env.NODE_ENV === 'production'
@@ -62,6 +62,10 @@ export function createSmtpTransport(o: SmtpOptions) {
       let text: string
       try { text = await o.resolveText(d) } catch { return { kind: 'retryable' } }
       if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text,'utf8') > 256*1024 || text.includes('\u0000')) return { kind: 'rejected' }
+      // Content resolution can take time; recheck the approval and instruction before handing mail to SMTP.
+      let at: number
+      try { at=now() } catch { return {kind:'blocked'} }
+      if (!Number.isSafeInteger(at) || at<0 || at>=d.approvedUntil || at>=d.instruction.expiresAt) return {kind:'blocked'}
       // Correlation identifier is locally generated, not a remote delivery receipt.
       const id = '<' + messageIdentity(d.tenant,d.id,d.attempts) + '>'
       if (id.length > 900) return { kind: 'rejected' }

@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
-import { MailerError, type Dispatch, type Event, type Store, type ControlKind, type ControlAssertion, type VerifiedProviderEvidence, type ProviderEvidence, type RetentionResult, type Limits } from './core.js'
+import { MailerError, type Dispatch, type Event, type Store, type ControlKind, type ControlAssertion, type VerifiedProviderEvidence, type ProviderEvidence, type RetentionResult, type Result } from './core.js'
 
 export interface SqlClient {
   query(sql: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>
@@ -36,7 +36,7 @@ async function transaction<T>(pool: SqlPool, work: (client: SqlClient) => Promis
   } finally { client.release(discard) }
 }
 function validKeyId(id: string) {
-  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id)) throw new MailerError('MAIL_DATABASE_CONFIG')
+  if (typeof id!=='string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(id)) throw new MailerError('MAIL_DATABASE_CONFIG')
 }
 export async function runMailerMigrations(pool: SqlPool, schema: string, runtimeRole: string, initialKeyId: string) {
   validKeyId(initialKeyId)
@@ -138,7 +138,7 @@ export async function activateMailerEncryptionKey(pool: SqlPool,schema: string,e
     if (r.rowCount!==1) throw new MailerError('MAIL_CONFLICT')
   })
 }
-export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
+export async function createPostgresStore(o: DatabaseOptions, now: () => number): Promise<Store> {
   const s = identifier(o.schema)
   identifier(o.runtimeRole)
   if (o.encryptionKey.byteLength !== 32 || o.identityKey.byteLength !== 32 ||
@@ -344,7 +344,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       return scoped(tenant,async c=>(await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND retention_until <= $2
         ORDER BY retention_until,id LIMIT $3`,[tenant,now,limit])).rows.map(open))
     },
-    async erase(tenant,id,expected,now,early,assertion): Promise<RetentionResult> {
+    async erase(tenant,id,expected,requestedAt,early,assertion,validUntil): Promise<RetentionResult> {
       return scoped(tenant,async c=>{
         await lockControls(c,tenant)
         const row=(await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND id=$2`,[tenant,id])).rows[0]
@@ -353,11 +353,13 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
         if (d.revision!==expected || assertion.tenantId!==tenant || assertion.resource!==id ||
             assertion.expectedRevision!==expected) throw new MailerError('MAIL_CONFLICT')
         if ((await holdState(c,tenant,id)).held) return {state:'held',id}
-        if (!early && d.retentionUntil>now) return {state:'not-due',id}
+        const at=now()
+        if (!Number.isSafeInteger(at) || at<requestedAt || at>=validUntil) return {state:'blocked',id}
+        if (!early && d.retentionUntil>at) return {state:'not-due',id}
         if (['queued','retryable','attempting','outcome-unknown'].includes(d.state)) return {state:'pending',id}
         const pending=await c.query(`SELECT 1 FROM ${s}.event WHERE tenant=$1 AND dispatch_id=$2 AND NOT relayed LIMIT 1`,[tenant,id])
         if (pending.rows.length) return {state:'pending',id}
-        await c.query(`INSERT INTO ${s}.tombstone(tenant,identity,id,erased_at) VALUES($1,$2,$3,$4)`,[tenant,row.identity,id,now])
+        await c.query(`INSERT INTO ${s}.tombstone(tenant,identity,id,erased_at) VALUES($1,$2,$3,$4)`,[tenant,row.identity,id,at])
         for (const t of ['hold_history','hold','evidence','event']) await c.query(`DELETE FROM ${s}.${t} WHERE tenant=$1 AND dispatch_id=$2`,[tenant,id])
         await c.query(`DELETE FROM ${s}.dispatch WHERE tenant=$1 AND id=$2`,[tenant,id])
         return {state:'erased',id}
@@ -439,7 +441,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
         ORDER BY revision LIMIT 256`,[tenant,dispatchId])).rows.map(r=>r.body as ProviderEvidence))
     },
     async evidenceOutcome(tenant,id,attempt) {
-      return scoped(tenant,async c=>{
+      return scoped<Result>(tenant,async c=>{
         const r=await c.query(`SELECT kind,id FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2 AND attempt=$3
           AND kind IN ('provider-rejected','provider-accepted','reported-delivered','bounced','complained')
           ORDER BY revision LIMIT 256`,[tenant,id,attempt])
