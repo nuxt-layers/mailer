@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
-import { MailerError, type Dispatch, type Event, type Store, type ControlKind, type ControlAssertion, type VerifiedProviderEvidence, type ProviderEvidence } from './core.js'
+import { MailerError, type Dispatch, type Event, type Store, type ControlKind, type ControlAssertion, type VerifiedProviderEvidence, type ProviderEvidence, type RetentionResult, type Limits } from './core.js'
 
 export interface SqlClient {
   query(sql: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>
@@ -12,6 +12,8 @@ export interface DatabaseOptions {
   runtimeRole: string
   /** Separate 32-byte server-side keys, never source-controlled. */
   encryptionKey: Uint8Array
+  encryptionKeyId: string
+  previousEncryptionKeys?: Readonly<Record<string, Uint8Array>>
   identityKey: Uint8Array
 }
 function identifier(value: string) {
@@ -40,8 +42,8 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     // Infrastructure allocates schema and scoped roles; this migration does not provision them.
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.dispatch (
       tenant text NOT NULL, id text NOT NULL, identity text NOT NULL,
-      revision integer NOT NULL CHECK(revision > 0), state text NOT NULL, next_at bigint NOT NULL,
-      sealed text NOT NULL, PRIMARY KEY(tenant,id), UNIQUE(tenant,identity)
+      revision integer NOT NULL CHECK(revision > 0), state text NOT NULL, next_at bigint NOT NULL, retention_until bigint NOT NULL, route text NOT NULL,
+      key_id text NOT NULL, sealed text NOT NULL, PRIMARY KEY(tenant,id), UNIQUE(tenant,identity)
     )`)
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.event (
       tenant text NOT NULL, id text NOT NULL, dispatch_id text NOT NULL,
@@ -57,6 +59,26 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
       PRIMARY KEY(tenant,id), UNIQUE(tenant,dispatch_id,revision),
       FOREIGN KEY(tenant,dispatch_id) REFERENCES ${s}.dispatch(tenant,id)
     )`)
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.tombstone (
+      tenant text NOT NULL, identity text NOT NULL, id text NOT NULL, erased_at bigint NOT NULL,
+      PRIMARY KEY(tenant,identity), UNIQUE(tenant,id)
+    )`)
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.hold (
+      tenant text NOT NULL, dispatch_id text NOT NULL, revision integer NOT NULL, held boolean NOT NULL,
+      PRIMARY KEY(tenant,dispatch_id), FOREIGN KEY(tenant,dispatch_id) REFERENCES ${s}.dispatch(tenant,id)
+    )`)
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.hold_history (
+      tenant text NOT NULL, dispatch_id text NOT NULL, revision integer NOT NULL, held boolean NOT NULL, assertion jsonb NOT NULL,
+      PRIMARY KEY(tenant,dispatch_id,revision), FOREIGN KEY(tenant,dispatch_id) REFERENCES ${s}.dispatch(tenant,id)
+    )`)
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.quota (
+      tenant text NOT NULL, kind text NOT NULL, bucket bigint NOT NULL, route text NOT NULL, count integer NOT NULL,
+      PRIMARY KEY(tenant,kind,bucket,route)
+    )`)
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.circuit (
+      tenant text NOT NULL, route text NOT NULL, failures integer NOT NULL, open_until bigint NOT NULL,
+      PRIMARY KEY(tenant,route)
+    )`)
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.control (
       tenant text NOT NULL, kind text NOT NULL CHECK(kind IN ('route','recipient')),
       target text NOT NULL, revision integer NOT NULL CHECK(revision > 0), blocked boolean NOT NULL,
@@ -70,7 +92,7 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     )`)
     await c.query(`CREATE INDEX IF NOT EXISTS mailer_due ON ${s}.dispatch(tenant,state,next_at)`)
     await c.query(`CREATE INDEX IF NOT EXISTS mailer_event_pending ON ${s}.event(tenant,relayed,dispatch_id,revision)`)
-    for (const table of ['dispatch','event','evidence','control','control_history']) {
+    for (const table of ['dispatch','event','evidence','control','control_history','tombstone','hold','hold_history','quota','circuit']) {
       await c.query(`ALTER TABLE ${s}.${table} ENABLE ROW LEVEL SECURITY`)
       await c.query(`ALTER TABLE ${s}.${table} FORCE ROW LEVEL SECURITY`)
       await c.query(`DROP POLICY IF EXISTS mailer_tenant ON ${s}.${table}`)
@@ -80,11 +102,17 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
       await c.query(`REVOKE ALL ON ${s}.${table} FROM PUBLIC`)
     }
     await c.query(`GRANT USAGE ON SCHEMA ${s} TO ${role}`)
-    await c.query(`GRANT SELECT, INSERT, UPDATE(revision,state,next_at,sealed) ON ${s}.dispatch TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT, UPDATE(revision,state,next_at,key_id,sealed) ON ${s}.dispatch TO ${role}`)
     await c.query(`GRANT SELECT, INSERT, UPDATE(relayed) ON ${s}.event TO ${role}`)
     await c.query(`GRANT SELECT, INSERT ON ${s}.evidence TO ${role}`)
     await c.query(`GRANT SELECT, INSERT, UPDATE(revision,blocked) ON ${s}.control TO ${role}`)
     await c.query(`GRANT SELECT, INSERT ON ${s}.control_history TO ${role}`)
+    for (const t of ['dispatch','event','evidence','hold','hold_history']) await c.query(`GRANT DELETE ON ${s}.${t} TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT ON ${s}.tombstone TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT, UPDATE(revision,held) ON ${s}.hold TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT ON ${s}.hold_history TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT, UPDATE(count), DELETE ON ${s}.quota TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT, UPDATE(failures,open_until) ON ${s}.circuit TO ${role}`)
   })
 }
 export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
@@ -93,21 +121,31 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
   if (o.encryptionKey.byteLength !== 32 || o.identityKey.byteLength !== 32 ||
       Buffer.from(o.encryptionKey).equals(Buffer.from(o.identityKey))) throw new MailerError('MAIL_DATABASE_CONFIG')
   const encryptionKey = Buffer.from(o.encryptionKey), identityKey = Buffer.from(o.identityKey)
-  const aad = (tenant: string, id: string) => Buffer.from(JSON.stringify([tenant,id]))
+  const activeKeyId = o.encryptionKeyId
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(activeKeyId)) throw new MailerError('MAIL_DATABASE_CONFIG')
+  const keys = new Map<string,Buffer>([[activeKeyId,encryptionKey]])
+  for (const [id,key] of Object.entries(o.previousEncryptionKeys ?? {})) {
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id) || keys.has(id) || key.byteLength !== 32 ||
+        Buffer.from(key).equals(identityKey)) throw new MailerError('MAIL_DATABASE_CONFIG')
+    keys.set(id,Buffer.from(key))
+  }
+  const aad = (tenant: string, id: string, keyId: string) => Buffer.from(JSON.stringify([tenant,id,keyId]))
   function seal(d: Dispatch) {
     const nonce = randomBytes(12), cipher = createCipheriv('aes-256-gcm', encryptionKey, nonce)
-    cipher.setAAD(aad(d.tenant,d.id))
+    cipher.setAAD(aad(d.tenant,d.id,activeKeyId))
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(d),'utf8'),cipher.final()])
     return Buffer.concat([nonce,cipher.getAuthTag(),ciphertext]).toString('base64')
   }
   function open(row: Record<string, unknown>): Dispatch {
     try {
       const data = Buffer.from(String(row.sealed),'base64')
-      const cipher = createDecipheriv('aes-256-gcm', encryptionKey, data.subarray(0,12))
-      cipher.setAAD(aad(String(row.tenant),String(row.id)))
+      const keyId = String(row.key_id), key = keys.get(keyId)
+      if (!key) throw new Error()
+      const cipher = createDecipheriv('aes-256-gcm', key, data.subarray(0,12))
+      cipher.setAAD(aad(String(row.tenant),String(row.id),keyId))
       cipher.setAuthTag(data.subarray(12,28))
       const d = JSON.parse(Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8')) as Dispatch
-      if (d.tenant !== row.tenant || d.id !== row.id || d.revision !== row.revision || d.state !== row.state || d.nextAt !== Number(row.next_at)) throw new Error()
+      if (d.tenant !== row.tenant || d.id !== row.id || d.revision !== row.revision || d.state !== row.state || d.nextAt !== Number(row.next_at) || d.retentionUntil !== Number(row.retention_until) || d.route !== row.route) throw new Error()
       return d
     } catch { throw new MailerError('MAIL_STORE_INTEGRITY') }
   }
@@ -126,7 +164,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     const role = r.rows[0]
     if (!role || role.role !== o.runtimeRole || role.rolsuper !== false || role.rolbypassrls !== false ||
         role.rolcreaterole !== false || role.rolcreatedb !== false) throw new MailerError('MAIL_DATABASE_ROLE')
-    for (const t of ['dispatch','event','evidence','control','control_history']) {
+    for (const t of ['dispatch','event','evidence','control','control_history','tombstone','hold','hold_history','quota','circuit']) {
       const check = await c.query(`SELECT relrowsecurity, relforcerowsecurity,
         pg_has_role(current_user,relowner,'MEMBER') AS owns FROM pg_class
         WHERE oid=to_regclass($1)`, [o.schema+'.'+t])
@@ -137,6 +175,43 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
   })
   async function lockControls(c: SqlClient, tenant: string) {
     await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',['mailer-control:'+o.schema+':'+tenant])
+  }
+  async function consumeQuota(c: SqlClient, tenant: string, kind: string, route: string, at: number, max: number) {
+    const bucket = Math.floor(at/60000)
+    const r = await c.query(`INSERT INTO ${s}.quota AS q(tenant,kind,bucket,route,count) VALUES($1,$2,$3,$4,1)
+      ON CONFLICT(tenant,kind,bucket,route) DO UPDATE SET count=q.count+1 WHERE q.count < $5 RETURNING count`,
+      [tenant,kind,bucket,route,max])
+    if (r.rowCount !== 1) throw new MailerError('MAIL_QUOTA')
+  }
+  async function circuitStatus(c: SqlClient, tenant: string, route: string) {
+    const r = await c.query(`SELECT failures,open_until FROM ${s}.circuit WHERE tenant=$1 AND route=$2`,[tenant,route])
+    return r.rows[0] ? {failures:Number(r.rows[0].failures),openUntil:Number(r.rows[0].open_until)} : {failures:0,openUntil:0}
+  }
+  async function checkAttempt(c: SqlClient,d: Dispatch,at: number) {
+    const route=d.route!
+    const status=await circuitStatus(c,d.tenant,route)
+    if (status.openUntil > at) throw new MailerError('MAIL_CIRCUIT_OPEN')
+    const active=await c.query(`SELECT count(*) AS n FROM ${s}.dispatch WHERE tenant=$1 AND route=$2 AND state='attempting'`,[d.tenant,route])
+    const cap=status.openUntil>0?1:d.limits.maxParallel
+    if (Number(active.rows[0]?.n) >= cap) throw new MailerError('MAIL_CAPACITY')
+    await consumeQuota(c,d.tenant,'attempt','tenant',at,d.limits.attemptsPerMinute)
+  }
+  async function finishAttempt(c: SqlClient,previous: Dispatch,next: Dispatch,at: number) {
+    if (previous.state !== 'attempting' || next.state === 'attempting' || next.state === 'expired') return
+    const route=previous.route!
+    const status=await circuitStatus(c,previous.tenant,route)
+    // Permanent recipient rejection is not evidence of a provider outage.
+    if (next.state === 'provider-rejected') return
+    const failures=next.state==='provider-accepted'?0:Math.min(1000000,status.failures+1)
+    const openUntil=failures===0?0:failures>=previous.limits.failureThreshold || status.openUntil>0?
+      Math.max(status.openUntil,at+previous.limits.cooldownMs):0
+    await c.query(`INSERT INTO ${s}.circuit(tenant,route,failures,open_until) VALUES($1,$2,$3,$4)
+      ON CONFLICT(tenant,route) DO UPDATE SET failures=excluded.failures,open_until=excluded.open_until`,
+      [previous.tenant,route,failures,openUntil])
+  }
+  async function holdState(c: SqlClient,tenant: string,id: string) {
+    const r=await c.query(`SELECT revision,held FROM ${s}.hold WHERE tenant=$1 AND dispatch_id=$2`,[tenant,id])
+    return r.rows[0]?{revision:Number(r.rows[0].revision),held:r.rows[0].held===true}:{revision:0,held:false}
   }
   async function controlState(c: SqlClient, tenant: string, kind: ControlKind, target: string) {
     const r = await c.query(`SELECT revision,blocked FROM ${s}.control WHERE tenant=$1 AND kind=$2 AND target=$3`,
@@ -162,10 +237,12 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     async insert(d,e) {
       return scoped(d.tenant,async c => {
         await lockControls(c,d.tenant)
-        const result = await c.query(`INSERT INTO ${s}.dispatch(tenant,id,identity,revision,state,next_at,sealed)
-          VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(tenant,identity) DO NOTHING RETURNING id`,
-          [d.tenant,d.id,identity(d),d.revision,d.state,d.nextAt,seal(d)])
-        if (result.rowCount === 1) { await checkControls(c,d); await append(c,e); return d }
+        const erased=await c.query(`SELECT 1 FROM ${s}.tombstone WHERE tenant=$1 AND identity=$2`,[d.tenant,identity(d)])
+        if (erased.rows.length) throw new MailerError('MAIL_ERASED')
+        const result = await c.query(`INSERT INTO ${s}.dispatch(tenant,id,identity,revision,state,next_at,retention_until,route,key_id,sealed)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(tenant,identity) DO NOTHING RETURNING id`,
+          [d.tenant,d.id,identity(d),d.revision,d.state,d.nextAt,d.retentionUntil,d.route,activeKeyId,seal(d)])
+        if (result.rowCount === 1) { await checkControls(c,d); await consumeQuota(c,d.tenant,'admission','tenant',e.at,d.limits.admissionsPerMinute); await append(c,e); return d }
         const existing = await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND identity=$2`,[d.tenant,identity(d)])
         if (!existing.rows[0]) throw new MailerError('MAIL_CONFLICT')
         const saved = open(existing.rows[0])
@@ -183,15 +260,16 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       if (previous.tenant !== next.tenant || previous.id !== next.id || next.revision !== previous.revision+1 ||
           JSON.stringify(previous.instruction) !== JSON.stringify(next.instruction)) throw new MailerError('MAIL_CONFLICT')
       return scoped(previous.tenant,async c => {
+        await lockControls(c,next.tenant)
         if (next.state === 'attempting' || (previous.state === 'outcome-unknown' && next.state === 'retryable')) {
-          await lockControls(c,next.tenant)
           await rejectConflictingEvidence(c,previous)
-          if (next.state === 'attempting') await checkControls(c,next)
+          if (next.state === 'attempting') { await checkControls(c,next); await checkAttempt(c,next,e.at) }
         }
-        const r = await c.query(`UPDATE ${s}.dispatch SET revision=$3,state=$4,next_at=$5,sealed=$6
-          WHERE tenant=$1 AND id=$2 AND revision=$7`,
-          [next.tenant,next.id,next.revision,next.state,next.nextAt,seal(next),previous.revision])
-        if (r.rowCount !== 1) return false
+        const r = await c.query(`UPDATE ${s}.dispatch SET revision=$3,state=$4,next_at=$5,key_id=$6,sealed=$7
+          WHERE tenant=$1 AND id=$2 AND revision=$8`,
+          [next.tenant,next.id,next.revision,next.state,next.nextAt,activeKeyId,seal(next),previous.revision])
+        if (r.rowCount !== 1) throw new MailerError('MAIL_CONFLICT')
+        await finishAttempt(c,previous,next,e.at)
         await append(c,e)
         return true
       })
@@ -204,6 +282,65 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     async due(tenant,now,limit) {
       return scoped(tenant,async c => (await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1
         AND state IN ('queued','retryable') AND next_at <= $2 ORDER BY next_at,id LIMIT $3`,[tenant,now,limit])).rows.map(open))
+    },
+    async getHold(tenant,id) { return scoped(tenant,c=>holdState(c,tenant,id)) },
+    async changeHold(tenant,id,expected,held,assertion) {
+      return scoped(tenant,async c=>{
+        await lockControls(c,tenant)
+        const row=await c.query(`SELECT 1 FROM ${s}.dispatch WHERE tenant=$1 AND id=$2`,[tenant,id])
+        if (!row.rows.length) throw new MailerError('MAIL_NOT_FOUND')
+        const current=await holdState(c,tenant,id)
+        if (current.revision!==expected) throw new MailerError('MAIL_CONFLICT')
+        const revision=expected+1
+        await c.query(`INSERT INTO ${s}.hold(tenant,dispatch_id,revision,held) VALUES($1,$2,$3,$4)
+          ON CONFLICT(tenant,dispatch_id) DO UPDATE SET revision=excluded.revision,held=excluded.held`,[tenant,id,revision,held])
+        await c.query(`INSERT INTO ${s}.hold_history(tenant,dispatch_id,revision,held,assertion)
+          VALUES($1,$2,$3,$4,$5::jsonb)`,[tenant,id,revision,held,JSON.stringify(assertion)])
+        return {revision,held}
+      })
+    },
+    async retentionDue(tenant,now,limit) {
+      return scoped(tenant,async c=>(await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND retention_until <= $2
+        ORDER BY retention_until,id LIMIT $3`,[tenant,now,limit])).rows.map(open))
+    },
+    async erase(tenant,id,expected,now,early,assertion): Promise<RetentionResult> {
+      return scoped(tenant,async c=>{
+        await lockControls(c,tenant)
+        const row=(await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND id=$2`,[tenant,id])).rows[0]
+        if (!row) throw new MailerError('MAIL_NOT_FOUND')
+        const d=open(row)
+        if (d.revision!==expected || assertion.tenantId!==tenant || assertion.resource!==id ||
+            assertion.expectedRevision!==expected) throw new MailerError('MAIL_CONFLICT')
+        if ((await holdState(c,tenant,id)).held) return {state:'held',id}
+        if (!early && d.retentionUntil>now) return {state:'not-due',id}
+        if (['queued','retryable','attempting','outcome-unknown'].includes(d.state)) return {state:'pending',id}
+        const pending=await c.query(`SELECT 1 FROM ${s}.event WHERE tenant=$1 AND dispatch_id=$2 AND NOT relayed LIMIT 1`,[tenant,id])
+        if (pending.rows.length) return {state:'pending',id}
+        await c.query(`INSERT INTO ${s}.tombstone(tenant,identity,id,erased_at) VALUES($1,$2,$3,$4)`,[tenant,row.identity,id,now])
+        for (const t of ['hold_history','hold','evidence','event']) await c.query(`DELETE FROM ${s}.${t} WHERE tenant=$1 AND dispatch_id=$2`,[tenant,id])
+        await c.query(`DELETE FROM ${s}.dispatch WHERE tenant=$1 AND id=$2`,[tenant,id])
+        return {state:'erased',id}
+      })
+    },
+    async rotateKeys(tenant,limit) {
+      return scoped(tenant,async c=>{
+        await lockControls(c,tenant)
+        const rows=(await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND key_id<>$2 ORDER BY id LIMIT $3 FOR UPDATE`,
+          [tenant,activeKeyId,limit+1])).rows
+        for (const row of rows.slice(0,limit)) {
+          const d=open(row)
+          await c.query(`UPDATE ${s}.dispatch SET key_id=$3,sealed=$4 WHERE tenant=$1 AND id=$2`,[tenant,d.id,activeKeyId,seal(d)])
+        }
+        return {rotated:Math.min(rows.length,limit),remaining:rows.length>limit}
+      })
+    },
+    async circuit(tenant,route) { return scoped(tenant,c=>circuitStatus(c,tenant,route)) },
+    async pruneQuota(tenant,now) {
+      return scoped(tenant,async c=>{
+        await lockControls(c,tenant)
+        const r=await c.query(`DELETE FROM ${s}.quota WHERE tenant=$1 AND bucket < $2`,[tenant,Math.floor(now/60000)-1440])
+        return r.rowCount??0
+      })
     },
     async getControl(tenant,kind,target) {
       return scoped(tenant,c => controlState(c,tenant,kind,target))

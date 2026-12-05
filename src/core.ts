@@ -1,7 +1,7 @@
 export type State = 'queued' | 'attempting' | 'provider-accepted' | 'provider-rejected' | 'retryable' | 'outcome-unknown' | 'expired' | 'cancelled' | 'retry-exhausted'
 export interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
 export interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
-export interface Dispatch { id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
+export interface Dispatch { retentionUntil: number; risk: Risk; limits: Limits; id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
 export type EvidenceKind = 'provider-accepted' | 'provider-rejected' | 'reported-delivered' | 'bounced' | 'complained'
 export interface VerifiedProviderEvidence {
   tenantId: string; dispatchId: string; route: string; attempt: number
@@ -37,8 +37,27 @@ export interface Store {
   acknowledgeEvent(tenant: string, id: string): Promise<void>
   recordEvidence(evidence: VerifiedProviderEvidence, observedAt: number): Promise<ProviderEvidence>
   getEvidence(tenant: string, dispatchId: string): Promise<ProviderEvidence[]>
+  getHold(tenant: string, id: string): Promise<HoldStatus>
+  changeHold(tenant: string, id: string, expected: number, held: boolean, assertion: ControlAssertion): Promise<HoldStatus>
+  retentionDue(tenant: string, now: number, limit: number): Promise<Dispatch[]>
+  erase(tenant: string, id: string, expected: number, now: number, early: boolean, assertion: ControlAssertion): Promise<RetentionResult>
+  rotateKeys(tenant: string, limit: number): Promise<{ rotated: number; remaining: boolean }>
+  circuit(tenant: string, route: string): Promise<CircuitStatus>
+  pruneQuota(tenant: string, now: number): Promise<number>
 }
-export interface Policy { route: string; version: string; maxAttempts: number; backoffMs: number }
+export type Risk = 'routine' | 'high' | 'critical'
+export interface Limits {
+  admissionsPerMinute: number; attemptsPerMinute: number; maxParallel: number
+  failureThreshold: number; cooldownMs: number
+}
+export interface Policy {
+  route: string; version: string; maxAttempts: number; backoffMs: number
+  risk: Risk; approvedUntil: number; retentionMs: number; limits: Limits
+}
+export interface RetentionDecision { allowed: boolean; hold: boolean; version: string; validUntil: number }
+export interface RetentionResult { state: 'erased' | 'held' | 'pending' | 'not-due' | 'blocked'; id: string }
+export interface CircuitStatus { failures: number; openUntil: number }
+export interface HoldStatus { revision: number; held: boolean }
 export interface Ports<E> {
   resolveCaller(context: E): Promise<Caller | undefined>
   decide(caller: Caller, action: string, resource: string): Promise<{ allowed: boolean; reason: string }>
@@ -57,6 +76,8 @@ export interface Ports<E> {
   captureControl?(assertion: Readonly<ControlAssertion>): Promise<boolean>
   // Must authenticate provider, verify signatures and bind evidence to a known submission attempt.
   verifyProviderEvidence?(input: unknown): Promise<VerifiedProviderEvidence | undefined>
+  // Authoritative Privacy/Legal decision at disposal time; absence, hold or stale decision blocks.
+  retentionDecision?(caller: Caller, dispatch: Readonly<Dispatch>, early: boolean): Promise<RetentionDecision | undefined>
 }
 export class MailerError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'MailerError' }
@@ -65,6 +86,7 @@ function reject(code: string): never { throw new MailerError(code) }
 function token(v: unknown, max = 256): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/u.test(v)
 }
+function bounded(v: unknown, low: number, high: number): v is number { return typeof v === 'number' && Number.isSafeInteger(v) && v >= low && v <= high }
 function opaque(v: unknown): v is string { return typeof v === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(v) }
 function address(v: unknown): v is string {
   if (!token(v, 254) || !/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+$/u.test(v)) return false
@@ -97,7 +119,12 @@ export function createMailerCore<E>(ports: Ports<E>) {
     let p: Policy | undefined
     try { p = await ports.eligibility(c, i) } catch { reject('MAIL_BLOCKED') }
     if (!p || !opaque(p.route) || !opaque(p.version) || !Number.isInteger(p.maxAttempts) || p.maxAttempts < 1 || p.maxAttempts > 20 ||
-        !Number.isSafeInteger(p.backoffMs) || p.backoffMs < 1000 || p.backoffMs > 86400000) reject('MAIL_BLOCKED')
+        !Number.isSafeInteger(p.backoffMs) || p.backoffMs < 1000 || p.backoffMs > 86400000 ||
+        !['routine','high','critical'].includes(p.risk) || !Number.isSafeInteger(p.approvedUntil) || p.approvedUntil <= now() ||
+        !Number.isSafeInteger(p.retentionMs) || p.retentionMs < 60000 || p.retentionMs > 366*86400000 ||
+        !p.limits || !bounded(p.limits.admissionsPerMinute,1,10000) || !bounded(p.limits.attemptsPerMinute,1,10000) ||
+        !bounded(p.limits.maxParallel,1,100) || !bounded(p.limits.failureThreshold,1,20) ||
+        !bounded(p.limits.cooldownMs,1000,86400000)) reject('MAIL_BLOCKED')
     return p
   }
   async function load(c: Caller, id: string, revision?: number) {
@@ -137,7 +164,61 @@ export function createMailerCore<E>(ports: Ports<E>) {
     const a = await capture(c, action, route, revision, reason)
     return ports.store.changeControl(c.tenantId, 'route', route, revision, blocked, a)
   }
+  async function dispose(ctx: E, id: string, revision: number, early: boolean, reason: string): Promise<RetentionResult> {
+    const c = await caller(ctx, early ? 'mailer.erase' : 'mailer.retention', id)
+    const d = await load(c,id,revision)
+    const t = now()
+    if (!early && d.retentionUntil > t) return { state:'not-due', id }
+    let decision: RetentionDecision | undefined
+    try { decision = await ports.retentionDecision?.(c,d,early) } catch { return {state:'blocked',id} }
+    if (!decision || !opaque(decision.version) || !Number.isSafeInteger(decision.validUntil) ||
+        decision.validUntil <= now() || decision.hold !== false || decision.allowed !== true) {
+      return { state: decision?.hold === true ? 'held' : 'blocked', id }
+    }
+    const a = await capture(c,early?'mailer.erase':'mailer.retention',id,revision,reason)
+    if (decision.validUntil <= now()) return {state:'blocked',id}
+    return ports.store.erase(c.tenantId,id,revision,now(),early,a)
+  }
   return {
+    async getLegalHold(ctx: E,id: string) {
+      const c = await caller(ctx,'mailer.read-hold',id)
+      await load(c,id)
+      return ports.store.getHold(c.tenantId,id)
+    },
+    async setLegalHold(ctx: E,id: string,revision: number,held: boolean,reason: string) {
+      if (typeof held !== 'boolean') reject('MAIL_INVALID')
+      const action = held ? 'mailer.place-hold' : 'mailer.release-hold'
+      const c = await caller(ctx,action,id)
+      await load(c,id)
+      const a = await capture(c,action,id,revision,reason)
+      return ports.store.changeHold(c.tenantId,id,revision,held,a)
+    },
+    async listRetentionDue(ctx: E,limit=50) {
+      const c = await caller(ctx,'mailer.list-retention','tenant')
+      validLimit(limit)
+      return visible(c,await ports.store.retentionDue(c.tenantId,now(),limit))
+    },
+    async expireRetention(ctx: E,id: string,revision: number,reason: string) {
+      return dispose(ctx,id,revision,false,reason)
+    },
+    async eraseDispatch(ctx: E,id: string,revision: number,reason: string) {
+      return dispose(ctx,id,revision,true,reason)
+    },
+    async rotateEncryptionKeys(ctx: E,limit=50,reason='KEY_ROTATION') {
+      const c = await caller(ctx,'mailer.rotate-keys','tenant')
+      validLimit(limit)
+      await capture(c,'mailer.rotate-keys','tenant',0,reason)
+      return ports.store.rotateKeys(c.tenantId,limit)
+    },
+    async pruneQuota(ctx: E) {
+      const c = await caller(ctx,'mailer.prune-quota','tenant')
+      return ports.store.pruneQuota(c.tenantId,now())
+    },
+    async getCircuitStatus(ctx: E,route: string) {
+      if (!opaque(route)) reject('MAIL_INVALID')
+      const c = await caller(ctx,'mailer.read-route',route)
+      return ports.store.circuit(c.tenantId,route)
+    },
     async getRouteControl(ctx: E, route: string) {
       if (!opaque(route)) reject('MAIL_INVALID')
       const c = await caller(ctx, 'mailer.read-route', route)
@@ -172,7 +253,11 @@ export function createMailerCore<E>(ports: Ports<E>) {
       const c = await caller(ctx, 'mailer.submit', i.source)
       if (i.expiresAt <= now()) reject('MAIL_EXPIRED')
       const p = await policy(c, i)
-      const d: Dispatch = { id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
+      if (p.risk !== 'routine') await capture(c,'mailer.submit-risk',i.source,0,'RISK_ADMISSION')
+      if (p.approvedUntil <= now() || i.expiresAt <= now()) reject('MAIL_BLOCKED')
+      const retentionUntil = i.expiresAt + p.retentionMs
+      if (!Number.isSafeInteger(retentionUntil) || i.expiresAt > now()+366*86400000) reject('MAIL_INVALID')
+      const d: Dispatch = { retentionUntil, risk:p.risk, limits:p.limits, id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
       if (!token(d.id)) reject('MAIL_INVALID_ID')
       return summary(await ports.store.insert(d, event(d)))
     },
@@ -249,10 +334,13 @@ export function createMailerCore<E>(ports: Ports<E>) {
       if (d.nextAt > now()) reject('MAIL_NOT_DUE')
       const p = await policy(c, d.instruction)
       if (p.route !== d.route) reject('MAIL_ROUTE_CHANGED')
+      const risk: Risk = d.risk === 'critical' || p.risk === 'critical' ? 'critical' : d.risk === 'high' || p.risk === 'high' ? 'high' : 'routine'
+      if (risk !== 'routine') await capture(c,'mailer.execute-risk',id,revision,'RISK_EXECUTION')
+      if (p.approvedUntil <= now()) reject('MAIL_BLOCKED')
       if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
       if (d.attempts >= p.maxAttempts) return summary(await move(d, { state: 'retry-exhausted' }))
-      const a = await move(d, { state: 'attempting', route: p.route, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
-      if (a.instruction.expiresAt <= now()) return summary(await move(a, { state: 'expired' }))
+      const a = await move(d, { state: 'attempting', route: p.route, risk, limits:p.limits, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
+      if (a.instruction.expiresAt <= now() || p.approvedUntil <= now()) return summary(await move(a, { state: 'expired' }))
       let result: Result
       try { result = await ports.submit(p.route, a) } catch { result = { kind: 'unknown' } }
       if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(a, { state: 'provider-accepted', providerRef: result.reference }))

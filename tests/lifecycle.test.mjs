@@ -23,7 +23,7 @@ function fixture(result = {kind:'accepted',reference:'synthetic-reference'}) {
     fixtureMode:true,store,now:()=>time,id:()=>String(records.size+1),
     resolveCaller: async ctx=>ctx?{tenantId:ctx,subjectId:'operator',assurance:'fixture'}:undefined,
     decide:async()=>({allowed:true,reason:'fixture'}),
-    eligibility:async()=>({route:'synthetic',version:'1',maxAttempts:2,backoffMs:1000}),
+    eligibility:async()=>({route:'synthetic',version:'1',maxAttempts:2,backoffMs:1000,risk:'routine',approvedUntil:100000,retentionMs:60000,limits:{admissionsPerMinute:20,attemptsPerMinute:20,maxParallel:2,failureThreshold:3,cooldownMs:1000}}),
     submit:async()=>{count++;return result},reconcile:async()=>({kind:'unknown'}),
     captureControl:async()=>true
   }
