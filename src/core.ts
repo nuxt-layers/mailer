@@ -2,7 +2,22 @@ export type State = 'queued' | 'attempting' | 'provider-accepted' | 'provider-re
 export interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
 export interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
 export interface Dispatch { id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
-export interface Event { id: string; tenant: string; dispatchId: string; revision: number; state: State; at: number; attempt: number; route?: string; policyVersion?: string; schemaVersion: 1 }
+export type EvidenceKind = 'provider-accepted' | 'provider-rejected' | 'reported-delivered' | 'bounced' | 'complained'
+export interface VerifiedProviderEvidence {
+  tenantId: string; dispatchId: string; route: string; attempt: number
+  providerEventId: string; kind: EvidenceKind; sourceAt?: number
+}
+export interface ProviderEvidence {
+  id: string; dispatchId: string; route: string; attempt: number; kind: EvidenceKind
+  revision: number; sourceAt?: number; observedAt: number
+  verification: 'verified-by-host-port'
+}
+export interface Event {
+  id: string; tenant: string; dispatchId: string; revision: number
+  stream: 'dispatch' | 'provider-evidence'
+  state: State; at: number; attempt: number; route?: string; policyVersion?: string
+  evidence?: ProviderEvidence; schemaVersion: 1
+}
 export type Result = { kind: 'accepted'; reference: string } | { kind: 'rejected' | 'retryable' | 'unknown' }
 export type ControlKind = 'route' | 'recipient'
 export interface ControlState { revision: number; blocked: boolean }
@@ -20,6 +35,8 @@ export interface Store {
   changeControl(tenant: string, kind: ControlKind, target: string, expectedRevision: number, blocked: boolean, assertion: ControlAssertion): Promise<ControlState>
   pendingEvents(tenant: string, limit: number): Promise<Event[]>
   acknowledgeEvent(tenant: string, id: string): Promise<void>
+  recordEvidence(evidence: VerifiedProviderEvidence, observedAt: number): Promise<ProviderEvidence>
+  getEvidence(tenant: string, dispatchId: string): Promise<ProviderEvidence[]>
 }
 export interface Policy { route: string; version: string; maxAttempts: number; backoffMs: number }
 export interface Ports<E> {
@@ -38,6 +55,8 @@ export interface Ports<E> {
   publish?(event: Readonly<Event>): Promise<boolean>
   // Independent compulsory control-evidence receipt, not a diagnostic log.
   captureControl?(assertion: Readonly<ControlAssertion>): Promise<boolean>
+  // Must authenticate provider, verify signatures and bind evidence to a known submission attempt.
+  verifyProviderEvidence?(input: unknown): Promise<VerifiedProviderEvidence | undefined>
 }
 export class MailerError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'MailerError' }
@@ -46,6 +65,7 @@ function reject(code: string): never { throw new MailerError(code) }
 function token(v: unknown, max = 256): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/u.test(v)
 }
+function opaque(v: unknown): v is string { return typeof v === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(v) }
 function address(v: unknown): v is string {
   if (!token(v, 254) || !/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+$/u.test(v)) return false
   const [local, domain] = v.split('@') as [string,string]
@@ -76,7 +96,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
   async function policy(c: Caller, i: Instruction): Promise<Policy> {
     let p: Policy | undefined
     try { p = await ports.eligibility(c, i) } catch { reject('MAIL_BLOCKED') }
-    if (!p || !token(p.route) || !token(p.version) || !Number.isInteger(p.maxAttempts) || p.maxAttempts < 1 || p.maxAttempts > 20 ||
+    if (!p || !opaque(p.route) || !opaque(p.version) || !Number.isInteger(p.maxAttempts) || p.maxAttempts < 1 || p.maxAttempts > 20 ||
         !Number.isSafeInteger(p.backoffMs) || p.backoffMs < 1000 || p.backoffMs > 86400000) reject('MAIL_BLOCKED')
     return p
   }
@@ -111,7 +131,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
     return assertion
   }
   async function routeControl(ctx: E, route: string, revision: number, blocked: boolean, reason: string) {
-    if (!token(route, 128)) reject('MAIL_INVALID')
+    if (!opaque(route)) reject('MAIL_INVALID')
     const action = blocked ? 'mailer.pause-route' : 'mailer.resume-route'
     const c = await caller(ctx, action, route)
     const a = await capture(c, action, route, revision, reason)
@@ -119,7 +139,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
   }
   return {
     async getRouteControl(ctx: E, route: string) {
-      if (!token(route, 128)) reject('MAIL_INVALID')
+      if (!opaque(route)) reject('MAIL_INVALID')
       const c = await caller(ctx, 'mailer.read-route', route)
       return ports.store.getControl(c.tenantId, 'route', route)
     },
@@ -128,6 +148,11 @@ export function createMailerCore<E>(ports: Ports<E>) {
     },
     async resumeTransportRoute(ctx: E, route: string, revision: number, reason: string) {
       return routeControl(ctx, route, revision, false, reason)
+    },
+    async getSuppressionControl(ctx: E, recipient: string) {
+      if (!address(recipient)) reject('MAIL_INVALID')
+      const c = await caller(ctx, 'mailer.read-suppression', 'recipient-suppression')
+      return ports.store.getControl(c.tenantId, 'recipient', recipient)
     },
     async applySuppression(ctx: E, recipient: string, revision: number, reason: string) {
       if (!address(recipient)) reject('MAIL_INVALID')
@@ -165,10 +190,29 @@ export function createMailerCore<E>(ports: Ports<E>) {
       validLimit(limit)
       return visible(c, await ports.store.list(c.tenantId, limit, true))
     },
+    async getProviderEvidence(ctx: E, id: string) {
+      const c = await caller(ctx, 'mailer.read', id)
+      await load(c, id)
+      return (await ports.store.getEvidence(c.tenantId, id)).filter(e => e.dispatchId === id)
+    },
+    async recordProviderEvidence(input: unknown) {
+      // Never use raw callback claims as authority or expose a caller-based bypass.
+      let e: VerifiedProviderEvidence | undefined
+      try { e = await ports.verifyProviderEvidence?.(input) } catch { reject('MAIL_EVIDENCE_DENIED') }
+      if (!e || !token(e.tenantId) || !token(e.dispatchId) || !opaque(e.route) ||
+          !token(e.providerEventId) || !Number.isInteger(e.attempt) || e.attempt < 1 || e.attempt > 20 ||
+          !['provider-accepted','provider-rejected','reported-delivered','bounced','complained'].includes(e.kind) ||
+          (e.sourceAt !== undefined && (!Number.isSafeInteger(e.sourceAt) || e.sourceAt < 0))) reject('MAIL_EVIDENCE_DENIED')
+      const saved = await ports.store.recordEvidence({
+        tenantId: e.tenantId, dispatchId: e.dispatchId, route: e.route, attempt: e.attempt,
+        providerEventId: e.providerEventId, kind: e.kind, sourceAt: e.sourceAt
+      },now())
+      return { id: saved.id, revision: saved.revision }
+    },
     async getAttemptHistory(ctx: E, id: string) {
       const c = await caller(ctx, 'mailer.read', id)
       await load(c, id)
-      return (await ports.store.history(c.tenantId, id)).filter(e => e.tenant === c.tenantId && e.dispatchId === id)
+      return (await ports.store.history(c.tenantId, id)).filter(e => e.tenant === c.tenantId && e.dispatchId === id && e.stream === 'dispatch')
     },
     async recoverInterruptedAttempt(ctx: E, id: string, revision: number, reason: string) {
       const c = await caller(ctx, 'mailer.reconcile', id)

@@ -16,6 +16,7 @@ function fixture(result = {kind:'accepted',reference:'synthetic-reference'}) {
     async due(tenant) {return [...records.values()].filter(d=>d.tenant===tenant)},
     async history(tenant,id) {return events.filter(e=>e.tenant===tenant&&e.dispatchId===id)},
     async pendingEvents(){return []},async acknowledgeEvent(){},
+    async getEvidence(){return []},async recordEvidence(){throw Error('no verification fixture')},
     async getControl(){return {revision:0,blocked:false}}, async changeControl(){throw Error('not implemented in fixture')}
   }
   const ports = {

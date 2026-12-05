@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto'
-import { MailerError, type Dispatch, type Event, type Store, type ControlKind, type ControlAssertion } from './core.js'
+import { MailerError, type Dispatch, type Event, type Store, type ControlKind, type ControlAssertion, type VerifiedProviderEvidence, type ProviderEvidence } from './core.js'
 
 export interface SqlClient {
   query(sql: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>
@@ -45,7 +45,15 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     )`)
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.event (
       tenant text NOT NULL, id text NOT NULL, dispatch_id text NOT NULL,
-      revision integer NOT NULL, body jsonb NOT NULL, relayed boolean NOT NULL DEFAULT false,
+      revision integer NOT NULL, stream text NOT NULL CHECK(stream IN ('dispatch','provider-evidence')),
+      body jsonb NOT NULL, relayed boolean NOT NULL DEFAULT false,
+      PRIMARY KEY(tenant,id), UNIQUE(tenant,dispatch_id,stream,revision),
+      FOREIGN KEY(tenant,dispatch_id) REFERENCES ${s}.dispatch(tenant,id)
+    )`)
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.evidence (
+      tenant text NOT NULL, id text NOT NULL, dispatch_id text NOT NULL,
+      revision integer NOT NULL, attempt integer NOT NULL, kind text NOT NULL,
+      fingerprint text NOT NULL, body jsonb NOT NULL,
       PRIMARY KEY(tenant,id), UNIQUE(tenant,dispatch_id,revision),
       FOREIGN KEY(tenant,dispatch_id) REFERENCES ${s}.dispatch(tenant,id)
     )`)
@@ -62,7 +70,7 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     )`)
     await c.query(`CREATE INDEX IF NOT EXISTS mailer_due ON ${s}.dispatch(tenant,state,next_at)`)
     await c.query(`CREATE INDEX IF NOT EXISTS mailer_event_pending ON ${s}.event(tenant,relayed,dispatch_id,revision)`)
-    for (const table of ['dispatch','event','control','control_history']) {
+    for (const table of ['dispatch','event','evidence','control','control_history']) {
       await c.query(`ALTER TABLE ${s}.${table} ENABLE ROW LEVEL SECURITY`)
       await c.query(`ALTER TABLE ${s}.${table} FORCE ROW LEVEL SECURITY`)
       await c.query(`DROP POLICY IF EXISTS mailer_tenant ON ${s}.${table}`)
@@ -74,6 +82,7 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     await c.query(`GRANT USAGE ON SCHEMA ${s} TO ${role}`)
     await c.query(`GRANT SELECT, INSERT, UPDATE(revision,state,next_at,sealed) ON ${s}.dispatch TO ${role}`)
     await c.query(`GRANT SELECT, INSERT, UPDATE(relayed) ON ${s}.event TO ${role}`)
+    await c.query(`GRANT SELECT, INSERT ON ${s}.evidence TO ${role}`)
     await c.query(`GRANT SELECT, INSERT, UPDATE(revision,blocked) ON ${s}.control TO ${role}`)
     await c.query(`GRANT SELECT, INSERT ON ${s}.control_history TO ${role}`)
   })
@@ -117,7 +126,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     const role = r.rows[0]
     if (!role || role.role !== o.runtimeRole || role.rolsuper !== false || role.rolbypassrls !== false ||
         role.rolcreaterole !== false || role.rolcreatedb !== false) throw new MailerError('MAIL_DATABASE_ROLE')
-    for (const t of ['dispatch','event','control','control_history']) {
+    for (const t of ['dispatch','event','evidence','control','control_history']) {
       const check = await c.query(`SELECT relrowsecurity, relforcerowsecurity,
         pg_has_role(current_user,relowner,'MEMBER') AS owns FROM pg_class
         WHERE oid=to_regclass($1)`, [o.schema+'.'+t])
@@ -138,9 +147,16 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     if (!d.route || (await controlState(c,d.tenant,'route',d.route)).blocked ||
         (await controlState(c,d.tenant,'recipient',d.instruction.recipient)).blocked) throw new MailerError('MAIL_BLOCKED')
   }
+  async function rejectConflictingEvidence(c: SqlClient, d: Dispatch) {
+    if (d.attempts === 0) return
+    const r = await c.query(`SELECT 1 FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2
+      AND attempt <= $3 AND kind IN ('provider-accepted','reported-delivered','bounced','complained') LIMIT 1`,
+      [d.tenant,d.id,d.attempts])
+    if (r.rows.length) throw new MailerError('MAIL_EVIDENCE_CONFLICT')
+  }
   async function append(c: SqlClient,e: Event) {
-    await c.query(`INSERT INTO ${s}.event(tenant,id,dispatch_id,revision,body)
-      VALUES($1,$2,$3,$4,$5::jsonb)`,[e.tenant,e.id,e.dispatchId,e.revision,JSON.stringify(e)])
+    await c.query(`INSERT INTO ${s}.event(tenant,id,dispatch_id,revision,stream,body)
+      VALUES($1,$2,$3,$4,$5,$6::jsonb)`,[e.tenant,e.id,e.dispatchId,e.revision,e.stream,JSON.stringify(e)])
   }
   return {
     async insert(d,e) {
@@ -167,7 +183,11 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       if (previous.tenant !== next.tenant || previous.id !== next.id || next.revision !== previous.revision+1 ||
           JSON.stringify(previous.instruction) !== JSON.stringify(next.instruction)) throw new MailerError('MAIL_CONFLICT')
       return scoped(previous.tenant,async c => {
-        if (next.state === 'attempting') { await lockControls(c,next.tenant); await checkControls(c,next) }
+        if (next.state === 'attempting' || (previous.state === 'outcome-unknown' && next.state === 'retryable')) {
+          await lockControls(c,next.tenant)
+          await rejectConflictingEvidence(c,previous)
+          if (next.state === 'attempting') await checkControls(c,next)
+        }
         const r = await c.query(`UPDATE ${s}.dispatch SET revision=$3,state=$4,next_at=$5,sealed=$6
           WHERE tenant=$1 AND id=$2 AND revision=$7`,
           [next.tenant,next.id,next.revision,next.state,next.nextAt,seal(next),previous.revision])
@@ -204,12 +224,45 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       })
     },
     async history(tenant,id) {
-      return scoped(tenant,async c => (await c.query(`SELECT body FROM ${s}.event WHERE tenant=$1 AND dispatch_id=$2
+      return scoped(tenant,async c => (await c.query(`SELECT body FROM ${s}.event WHERE tenant=$1 AND dispatch_id=$2 AND stream='dispatch'
         ORDER BY revision LIMIT 256`,[tenant,id])).rows.map(r=>r.body as Event))
+    },
+    async recordEvidence(e: VerifiedProviderEvidence, observedAt) {
+      return scoped(e.tenantId,async c => {
+        await lockControls(c,e.tenantId)
+        const id = createHmac('sha256',identityKey).update(JSON.stringify(['provider-evidence',e.tenantId,e.route,e.providerEventId])).digest('hex')
+        const fingerprint = createHmac('sha256',identityKey).update(JSON.stringify([e.dispatchId,e.route,e.attempt,e.kind,e.sourceAt??null])).digest('hex')
+        const existing = await c.query(`SELECT fingerprint,body FROM ${s}.evidence WHERE tenant=$1 AND id=$2`,[e.tenantId,id])
+        if (existing.rows[0]) {
+          if (existing.rows[0].fingerprint !== fingerprint) throw new MailerError('MAIL_EVIDENCE_CONFLICT')
+          return existing.rows[0].body as ProviderEvidence
+        }
+        const attempt = await c.query(`SELECT 1 FROM ${s}.event WHERE tenant=$1 AND dispatch_id=$2 AND stream='dispatch'
+          AND body->>'state'='attempting' AND body->>'attempt'=$3 AND body->>'route'=$4 LIMIT 1`,
+          [e.tenantId,e.dispatchId,String(e.attempt),e.route])
+        if (!attempt.rows.length) throw new MailerError('MAIL_EVIDENCE_DENIED')
+        const row = await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND id=$2`,[e.tenantId,e.dispatchId])
+        if (!row.rows[0]) throw new MailerError('MAIL_EVIDENCE_DENIED')
+        const d = open(row.rows[0])
+        const seq = await c.query(`SELECT COALESCE(max(revision),0)+1 AS next FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2`,[e.tenantId,e.dispatchId])
+        const revision = Number(seq.rows[0]?.next)
+        if (!Number.isSafeInteger(revision) || revision < 1 || revision > 2147483647) throw new MailerError('MAIL_EVIDENCE_CONFLICT')
+        const evidence: ProviderEvidence = { id, dispatchId:e.dispatchId, route:e.route, attempt:e.attempt, kind:e.kind,
+          revision, sourceAt:e.sourceAt, observedAt, verification:'verified-by-host-port' }
+        await c.query(`INSERT INTO ${s}.evidence(tenant,id,dispatch_id,revision,attempt,kind,fingerprint,body)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,[e.tenantId,id,e.dispatchId,revision,e.attempt,e.kind,fingerprint,JSON.stringify(evidence)])
+        await append(c,{ id:'evidence:'+id, tenant:e.tenantId, dispatchId:e.dispatchId, revision,
+          stream:'provider-evidence', state:d.state, at:observedAt, attempt:e.attempt, route:e.route, evidence, schemaVersion:1 })
+        return evidence
+      })
+    },
+    async getEvidence(tenant,dispatchId) {
+      return scoped(tenant,async c => (await c.query(`SELECT body FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2
+        ORDER BY revision LIMIT 256`,[tenant,dispatchId])).rows.map(r=>r.body as ProviderEvidence))
     },
     async pendingEvents(tenant,limit) {
       return scoped(tenant,async c => (await c.query(`SELECT body FROM ${s}.event WHERE tenant=$1 AND NOT relayed
-        ORDER BY dispatch_id,revision LIMIT $2`,[tenant,limit])).rows.map(r=>r.body as Event))
+        ORDER BY dispatch_id,stream,revision LIMIT $2`,[tenant,limit])).rows.map(r=>r.body as Event))
     },
     async acknowledgeEvent(tenant,id) {
       await scoped(tenant,async c => { await c.query(`UPDATE ${s}.event SET relayed=true WHERE tenant=$1 AND id=$2`,[tenant,id]) })

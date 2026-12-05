@@ -23,12 +23,14 @@ export async function composeMailer<E>(options: Composition<E>) {
     reconcile: dispatch => transport.reconcile(dispatch) })
   return { ...service,
     async getTransportReadiness(ctx: E) {
+      try {
       const caller = await options.resolveCaller(ctx)
       if (!caller?.tenantId || !caller.subjectId || caller.assurance == null ||
           (await options.decide(caller, 'mailer.readiness', 'tenant'))?.allowed !== true) {
         return { state: 'unavailable' as const }
       }
-      try { return await transport.readiness() } catch { return { state: 'unavailable' as const } }
+      return await transport.readiness()
+      } catch { return { state: 'unavailable' as const } }
     }
   }
 }

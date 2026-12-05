@@ -1,5 +1,5 @@
 import { createMailerCore, MailerError, type Ports } from './core.js'
-export { MailerError, type State, type Caller, type Instruction, type Dispatch, type Event, type Result, type Store, type Policy, type Ports, type ControlKind, type ControlState, type ControlAssertion } from './core.js'
+export { MailerError, type State, type Caller, type Instruction, type Dispatch, type Event, type Result, type Store, type Policy, type Ports, type ControlKind, type ControlState, type ControlAssertion, type EvidenceKind, type VerifiedProviderEvidence, type ProviderEvidence } from './core.js'
 export { composeMailer, type Composition } from './compose.js'
 export { runMailerMigrations, type SqlPool, type DatabaseOptions } from './postgres.js'
 export { type SmtpOptions } from './smtp.js'
