@@ -92,7 +92,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
     } catch { reject('MAIL_DENIED') }
   }
   function now() { const t = ports.now(); if (!Number.isSafeInteger(t) || t < 0) reject('MAIL_CLOCK'); return t }
-  function event(d: Dispatch): Event { return { id: d.id + ':' + d.revision, tenant: d.tenant, dispatchId: d.id, revision: d.revision, state: d.state, at: now(), attempt: d.attempts, route: d.route, policyVersion: d.policyVersion, schemaVersion: 1 } }
+  function event(d: Dispatch): Event { return { id: d.id + ':' + d.revision, tenant: d.tenant, dispatchId: d.id, revision: d.revision, stream: 'dispatch', state: d.state, at: now(), attempt: d.attempts, route: d.route, policyVersion: d.policyVersion, schemaVersion: 1 } }
   async function policy(c: Caller, i: Instruction): Promise<Policy> {
     let p: Policy | undefined
     try { p = await ports.eligibility(c, i) } catch { reject('MAIL_BLOCKED') }
