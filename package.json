@@ -11,13 +11,15 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./operator": "./ui/MailerOperator.vue"
   },
   "files": [
     "dist",
     "CONTRACT.md",
     "STORAGE-REGISTER.md",
-    "infrastructure-requirements.json"
+    "infrastructure-requirements.json",
+    "ui"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -30,5 +32,13 @@
   "devDependencies": {
     "@types/node": "26.6.11",
     "typescript": "6.0.3"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.0"
+  },
+  "peerDependenciesMeta": {
+    "vue": {
+      "optional": true
+    }
   }
 }

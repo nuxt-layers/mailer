@@ -8,7 +8,7 @@ function fixture(result = {kind:'accepted',reference:'synthetic-reference'}) {
   const store = {
     async insert(d,e) { const key = d.tenant+':'+d.instruction.idempotencyKey
       const previous = [...records.values()].find(r=>r.tenant+':'+r.instruction.idempotencyKey===key)
-      if (previous) { if (JSON.stringify(previous.instruction)!==JSON.stringify(d.instruction)) throw Error('conflict'); return structuredClone(previous) }
+      if (previous) { if (previous.deliveryMode!==d.deliveryMode||JSON.stringify(previous.instruction)!==JSON.stringify(d.instruction)) throw Error('conflict'); return structuredClone(previous) }
       records.set(d.id,structuredClone(d));events.push(e);return structuredClone(d) },
     async get(tenant,id) { const d=records.get(id); return d?.tenant===tenant?structuredClone(d):undefined },
     async transition(p,n,e) { if(records.get(p.id)?.revision!==p.revision)return false;records.set(n.id,structuredClone(n));events.push(e);return true },
@@ -16,14 +16,14 @@ function fixture(result = {kind:'accepted',reference:'synthetic-reference'}) {
     async due(tenant) {return [...records.values()].filter(d=>d.tenant===tenant)},
     async history(tenant,id) {return events.filter(e=>e.tenant===tenant&&e.dispatchId===id)},
     async pendingEvents(){return []},async acknowledgeEvent(){},
-    async getEvidence(){return []},async recordEvidence(){throw Error('no verification fixture')},
+    async getEvidence(){return []},async evidenceOutcome(){return {kind:'unknown'}},async recordEvidence(){throw Error('no verification fixture')},
     async getControl(){return {revision:0,blocked:false}}, async changeControl(){throw Error('not implemented in fixture')}
   }
   const ports = {
     fixtureMode:true,store,now:()=>time,id:()=>String(records.size+1),
     resolveCaller: async ctx=>ctx?{tenantId:ctx,subjectId:'operator',assurance:'fixture'}:undefined,
     decide:async()=>({allowed:true,reason:'fixture'}),
-    eligibility:async()=>({route:'synthetic',version:'1',maxAttempts:2,backoffMs:1000,risk:'routine',approvedUntil:100000,retentionMs:60000,limits:{admissionsPerMinute:20,attemptsPerMinute:20,maxParallel:2,failureThreshold:3,cooldownMs:1000}}),
+    eligibility:async()=>({route:'synthetic',version:'1',maxAttempts:2,backoffMs:1000,risk:'routine',allowDirect:true,approvedUntil:100000,retentionMs:60000,limits:{admissionsPerMinute:20,attemptsPerMinute:20,maxParallel:2,failureThreshold:3,cooldownMs:1000}}),
     submit:async()=>{count++;return result},reconcile:async()=>({kind:'unknown'}),
     captureControl:async()=>true
   }
@@ -61,4 +61,14 @@ test('external envelope, malformed address and denied caller never submit',async
   await assert.rejects(f.service.submitMail('tenant-a',{...instruction,recipient:'a..b@example.test'}),{code:'MAIL_INVALID'})
   await assert.rejects(f.service.submitMail(null,instruction),{code:'MAIL_DENIED'})
   assert.equal(f.calls(),0)
+})
+
+test('direct mode makes one attempt and never queues automatic retry',async()=>{
+  const f=fixture({kind:'retryable'}),s=f.service
+  const d=await s.sendDirect('tenant-a',instruction)
+  assert.equal(d.deliveryMode,'direct')
+  assert.equal(d.state,'retry-exhausted')
+  assert.equal((await s.sendDirect('tenant-a',instruction)).id,d.id)
+  await assert.rejects(s.dispatchPending('tenant-a',d.id,d.revision),{code:'MAIL_MODE'})
+  assert.equal(f.calls(),1)
 })

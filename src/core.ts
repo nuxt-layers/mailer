@@ -1,7 +1,8 @@
 export type State = 'queued' | 'attempting' | 'provider-accepted' | 'provider-rejected' | 'retryable' | 'outcome-unknown' | 'expired' | 'cancelled' | 'retry-exhausted' | 'policy-blocked'
 export interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
 export interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
-export interface Dispatch { retentionUntil: number; risk: Risk; limits: Limits; id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
+export type DeliveryMode = 'durable' | 'direct'
+export interface Dispatch { deliveryMode: DeliveryMode; retentionUntil: number; risk: Risk; limits: Limits; id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
 export type EvidenceKind = 'provider-accepted' | 'provider-rejected' | 'reported-delivered' | 'bounced' | 'complained'
 export interface VerifiedProviderEvidence {
   tenantId: string; dispatchId: string; route: string; attempt: number
@@ -54,7 +55,7 @@ export interface Limits {
 }
 export interface Policy {
   route: string; version: string; maxAttempts: number; backoffMs: number
-  risk: Risk; approvedUntil: number; retentionMs: number; limits: Limits
+  risk: Risk; approvedUntil: number; retentionMs: number; limits: Limits; allowDirect?: boolean
 }
 export interface RetentionDecision { allowed: boolean; hold: boolean; version: string; validUntil: number }
 export interface RetentionResult { state: 'erased' | 'held' | 'pending' | 'not-due' | 'blocked'; id: string }
@@ -104,7 +105,7 @@ function validate(i: Instruction): Instruction {
     purpose: i.purpose, source: i.source, idempotencyKey: i.idempotencyKey, expiresAt: i.expiresAt }
 }
 function summary(d: Dispatch) {
-  return { id: d.id, revision: d.revision, state: d.state, attempts: d.attempts, nextAt: d.nextAt }
+  return { id: d.id, revision: d.revision, state: d.state, attempts: d.attempts, nextAt: d.nextAt, deliveryMode:d.deliveryMode }
 }
 export function createMailerCore<E>(ports: Ports<E>) {
   async function caller(ctx: E, action: string, resource: string): Promise<Caller> {
@@ -180,6 +181,57 @@ export function createMailerCore<E>(ports: Ports<E>) {
     const a = await capture(c,early?'mailer.erase':'mailer.retention',id,revision,reason)
     if (decision.validUntil <= now()) return {state:'blocked',id}
     return ports.store.erase(c.tenantId,id,revision,now(),early,a)
+  }
+  async function admit(ctx: E, input: Instruction, deliveryMode: DeliveryMode) {
+      const i = validate(input)
+      if (![i.sender,i.recipient].every(a => /@(?:[a-z0-9-]+\.)+test$/i.test(a))) reject('MAIL_SYNTHETIC_ONLY')
+      const c = await caller(ctx, deliveryMode==='direct'?'mailer.submit-direct':'mailer.submit', i.source)
+      if (i.expiresAt <= now()) reject('MAIL_EXPIRED')
+      const p = await policy(c, i)
+      if (deliveryMode==='direct' && (p.allowDirect!==true || p.risk!=='routine')) reject('MAIL_BLOCKED')
+      if (p.risk !== 'routine') {
+        const action='mailer.submit-'+p.risk
+        if ((await ports.decide(c,action,i.source))?.allowed !== true) reject('MAIL_DENIED')
+        await capture(c,action,i.source,0,'RISK_ADMISSION')
+      }
+      if (p.approvedUntil <= now() || i.expiresAt <= now()) reject('MAIL_BLOCKED')
+      const retentionUntil = i.expiresAt + p.retentionMs
+      if (!Number.isSafeInteger(retentionUntil) || i.expiresAt > now()+366*86400000) reject('MAIL_INVALID')
+      const d: Dispatch = { deliveryMode, retentionUntil, risk:p.risk, limits:p.limits, id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
+      if (!token(d.id)) reject('MAIL_INVALID_ID')
+      return summary(await ports.store.insert(d, event(d)))
+  }
+  async function execute(ctx: E, id: string, revision: number, mode: DeliveryMode) {
+      const c = await caller(ctx, mode==='direct'?'mailer.execute-direct':'mailer.execute', id)
+      const d = await load(c, id, revision)
+      if (d.deliveryMode!==mode) reject('MAIL_MODE')
+      if (d.state !== 'queued' && d.state !== 'retryable') reject('MAIL_STATE')
+      if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
+      if (d.nextAt > now()) reject('MAIL_NOT_DUE')
+      const p = await policy(c, d.instruction)
+      if (mode==='direct' && (p.allowDirect!==true || p.risk!=='routine' || d.risk!=='routine')) reject('MAIL_BLOCKED')
+      if (p.route !== d.route) reject('MAIL_ROUTE_CHANGED')
+      const risk: Risk = d.risk === 'critical' || p.risk === 'critical' ? 'critical' : d.risk === 'high' || p.risk === 'high' ? 'high' : 'routine'
+      if (risk !== 'routine') {
+        const action='mailer.execute-'+risk
+        if ((await ports.decide(c,action,id))?.allowed !== true) reject('MAIL_DENIED')
+        await capture(c,action,id,revision,'RISK_EXECUTION')
+      }
+      if (p.approvedUntil <= now()) reject('MAIL_BLOCKED')
+      if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
+      if (d.attempts >= p.maxAttempts) return summary(await move(d, { state: 'retry-exhausted' }))
+      const a = await move(d, { state: 'attempting', route: p.route, risk, limits:p.limits, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
+      if (a.instruction.expiresAt <= now()) return summary(await move(a, { state: 'expired' }))
+      if (p.approvedUntil <= now()) return summary(await move(a, { state: 'policy-blocked' }))
+      let result: Result
+      try { result = await ports.submit(p.route, a) } catch { result = { kind: 'unknown' } }
+      if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(a, { state: 'provider-accepted', providerRef: result.reference }))
+      if (result?.kind === 'rejected') return summary(await move(a, { state: 'provider-rejected' }))
+      if (result?.kind === 'retryable') {
+        const nextAt = now() + Math.min(86400000, p.backoffMs * 2 ** (a.attempts - 1))
+        return summary(await move(a, { state: mode==='direct' || a.attempts >= p.maxAttempts ? 'retry-exhausted' : nextAt >= a.instruction.expiresAt ? 'expired' : 'retryable', nextAt }))
+      }
+      return summary(await move(a, { state: 'outcome-unknown' }))
   }
   return {
     async getErasureStatus(ctx: E,id: string) {
@@ -260,23 +312,14 @@ export function createMailerCore<E>(ports: Ports<E>) {
       validLimit(limit)
       return visible(c, await ports.store.due(c.tenantId, now(), limit))
     },
-    async submitMail(ctx: E, input: Instruction) {
-      const i = validate(input)
-      if (![i.sender,i.recipient].every(a => /@(?:[a-z0-9-]+\.)+test$/i.test(a))) reject('MAIL_SYNTHETIC_ONLY')
-      const c = await caller(ctx, 'mailer.submit', i.source)
-      if (i.expiresAt <= now()) reject('MAIL_EXPIRED')
-      const p = await policy(c, i)
-      if (p.risk !== 'routine') {
-        const action='mailer.submit-'+p.risk
-        if ((await ports.decide(c,action,i.source))?.allowed !== true) reject('MAIL_DENIED')
-        await capture(c,action,i.source,0,'RISK_ADMISSION')
-      }
-      if (p.approvedUntil <= now() || i.expiresAt <= now()) reject('MAIL_BLOCKED')
-      const retentionUntil = i.expiresAt + p.retentionMs
-      if (!Number.isSafeInteger(retentionUntil) || i.expiresAt > now()+366*86400000) reject('MAIL_INVALID')
-      const d: Dispatch = { retentionUntil, risk:p.risk, limits:p.limits, id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
-      if (!token(d.id)) reject('MAIL_INVALID_ID')
-      return summary(await ports.store.insert(d, event(d)))
+    async submitMail(ctx: E,input: Instruction) {
+      return admit(ctx,input,'durable')
+    },
+    async sendDirect(ctx: E,input: Instruction) {
+      const d=await admit(ctx,input,'direct')
+      if (d.deliveryMode!=='direct') reject('MAIL_MODE')
+      if (d.state!=='queued') return d
+      return execute(ctx,d.id,d.revision,'direct')
     },
     async getDispatch(ctx: E, id: string) {
       const c = await caller(ctx, 'mailer.read', id)
@@ -343,35 +386,8 @@ export function createMailerCore<E>(ports: Ports<E>) {
       if (d.state !== 'queued' && d.state !== 'retryable') reject('MAIL_STATE')
       return summary(await move(d, { state: 'cancelled' }))
     },
-    async dispatchPending(ctx: E, id: string, revision: number) {
-      const c = await caller(ctx, 'mailer.execute', id)
-      const d = await load(c, id, revision)
-      if (d.state !== 'queued' && d.state !== 'retryable') reject('MAIL_STATE')
-      if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
-      if (d.nextAt > now()) reject('MAIL_NOT_DUE')
-      const p = await policy(c, d.instruction)
-      if (p.route !== d.route) reject('MAIL_ROUTE_CHANGED')
-      const risk: Risk = d.risk === 'critical' || p.risk === 'critical' ? 'critical' : d.risk === 'high' || p.risk === 'high' ? 'high' : 'routine'
-      if (risk !== 'routine') {
-        const action='mailer.execute-'+risk
-        if ((await ports.decide(c,action,id))?.allowed !== true) reject('MAIL_DENIED')
-        await capture(c,action,id,revision,'RISK_EXECUTION')
-      }
-      if (p.approvedUntil <= now()) reject('MAIL_BLOCKED')
-      if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
-      if (d.attempts >= p.maxAttempts) return summary(await move(d, { state: 'retry-exhausted' }))
-      const a = await move(d, { state: 'attempting', route: p.route, risk, limits:p.limits, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
-      if (a.instruction.expiresAt <= now()) return summary(await move(a, { state: 'expired' }))
-      if (p.approvedUntil <= now()) return summary(await move(a, { state: 'policy-blocked' }))
-      let result: Result
-      try { result = await ports.submit(p.route, a) } catch { result = { kind: 'unknown' } }
-      if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(a, { state: 'provider-accepted', providerRef: result.reference }))
-      if (result?.kind === 'rejected') return summary(await move(a, { state: 'provider-rejected' }))
-      if (result?.kind === 'retryable') {
-        const nextAt = now() + Math.min(86400000, p.backoffMs * 2 ** (a.attempts - 1))
-        return summary(await move(a, { state: a.attempts >= p.maxAttempts ? 'retry-exhausted' : nextAt >= a.instruction.expiresAt ? 'expired' : 'retryable', nextAt }))
-      }
-      return summary(await move(a, { state: 'outcome-unknown' }))
+    async dispatchPending(ctx: E,id: string,revision: number) {
+      return execute(ctx,id,revision,'durable')
     },
     async reconcileAttempt(ctx: E, id: string, revision: number, reason: string) {
       const c = await caller(ctx, 'mailer.reconcile', id)
@@ -386,7 +402,7 @@ export function createMailerCore<E>(ports: Ports<E>) {
       if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(d, { state: 'provider-accepted', providerRef: result.reference }))
       if (result?.kind === 'rejected') return summary(await move(d, { state: 'provider-rejected' }))
       // Definitive non-submission is required for retry; current eligibility is checked again at execution.
-      if (result?.kind === 'retryable') return summary(await move(d, { state: 'retryable', nextAt: now() }))
+      if (result?.kind === 'retryable') return summary(await move(d, { state: d.deliveryMode==='direct'?'retry-exhausted':'retryable', nextAt: now() }))
       return summary(d)
     }
   }

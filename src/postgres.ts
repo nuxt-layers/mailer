@@ -54,7 +54,7 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     await c.query(`GRANT SELECT ON ${s}.key_policy TO ${role}`)
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.dispatch (
       tenant text NOT NULL, id text NOT NULL, identity text NOT NULL,
-      revision integer NOT NULL CHECK(revision > 0), state text NOT NULL, next_at bigint NOT NULL, retention_until bigint NOT NULL, route text NOT NULL,
+      revision integer NOT NULL CHECK(revision > 0), state text NOT NULL, next_at bigint NOT NULL, retention_until bigint NOT NULL, route text NOT NULL, delivery_mode text NOT NULL CHECK(delivery_mode IN ('direct','durable')),
       key_id text NOT NULL, sealed text NOT NULL, PRIMARY KEY(tenant,id), UNIQUE(tenant,identity)
     )`)
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.event (
@@ -168,7 +168,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       cipher.setAAD(aad(String(row.tenant),String(row.id),keyId))
       cipher.setAuthTag(data.subarray(12,28))
       const d = JSON.parse(Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString('utf8')) as Dispatch
-      if (d.tenant !== row.tenant || d.id !== row.id || d.revision !== row.revision || d.state !== row.state || d.nextAt !== Number(row.next_at) || d.retentionUntil !== Number(row.retention_until) || d.route !== row.route) throw new Error()
+      if (d.tenant !== row.tenant || d.id !== row.id || d.revision !== row.revision || d.state !== row.state || d.nextAt !== Number(row.next_at) || d.retentionUntil !== Number(row.retention_until) || d.route !== row.route || d.deliveryMode !== row.delivery_mode) throw new Error()
       return d
     } catch { throw new MailerError('MAIL_STORE_INTEGRITY') }
   }
@@ -272,14 +272,14 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
         await lockControls(c,d.tenant)
         const erased=await c.query(`SELECT 1 FROM ${s}.tombstone WHERE tenant=$1 AND identity=$2`,[d.tenant,identity(d)])
         if (erased.rows.length) throw new MailerError('MAIL_ERASED')
-        const result = await c.query(`INSERT INTO ${s}.dispatch(tenant,id,identity,revision,state,next_at,retention_until,route,key_id,sealed)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(tenant,identity) DO NOTHING RETURNING id`,
-          [d.tenant,d.id,identity(d),d.revision,d.state,d.nextAt,d.retentionUntil,d.route,activeKeyId,seal(d)])
+        const result = await c.query(`INSERT INTO ${s}.dispatch(tenant,id,identity,revision,state,next_at,retention_until,route,delivery_mode,key_id,sealed)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(tenant,identity) DO NOTHING RETURNING id`,
+          [d.tenant,d.id,identity(d),d.revision,d.state,d.nextAt,d.retentionUntil,d.route,d.deliveryMode,activeKeyId,seal(d)])
         if (result.rowCount === 1) { await checkControls(c,d); await consumeQuota(c,d.tenant,'admission','tenant',e.at,d.limits.admissionsPerMinute); await append(c,e); return d }
         const existing = await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1 AND identity=$2`,[d.tenant,identity(d)])
         if (!existing.rows[0]) throw new MailerError('MAIL_CONFLICT')
         const saved = open(existing.rows[0])
-        if (JSON.stringify(saved.instruction) !== JSON.stringify(d.instruction)) throw new MailerError('MAIL_IDEMPOTENCY_CONFLICT')
+        if (saved.deliveryMode !== d.deliveryMode || JSON.stringify(saved.instruction) !== JSON.stringify(d.instruction)) throw new MailerError('MAIL_IDEMPOTENCY_CONFLICT')
         return saved
       })
     },
@@ -291,7 +291,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     },
     async transition(previous,next,e) {
       if (previous.tenant !== next.tenant || previous.id !== next.id || next.revision !== previous.revision+1 ||
-          JSON.stringify(previous.instruction) !== JSON.stringify(next.instruction)) throw new MailerError('MAIL_CONFLICT')
+          previous.deliveryMode !== next.deliveryMode || JSON.stringify(previous.instruction) !== JSON.stringify(next.instruction)) throw new MailerError('MAIL_CONFLICT')
       return scoped(previous.tenant,async c => {
         await lockControls(c,next.tenant)
         if (next.state === 'attempting' || (previous.state === 'outcome-unknown' && next.state === 'retryable')) {
@@ -314,7 +314,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     },
     async due(tenant,now,limit) {
       return scoped(tenant,async c => (await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1
-        AND state IN ('queued','retryable') AND next_at <= $2 ORDER BY next_at,id LIMIT $3`,[tenant,now,limit])).rows.map(open))
+        AND delivery_mode='durable' AND state IN ('queued','retryable') AND next_at <= $2 ORDER BY next_at,id LIMIT $3`,[tenant,now,limit])).rows.map(open))
     },
     async getErasure(tenant,id) {
       return scoped(tenant,async c=>{
