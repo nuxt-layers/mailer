@@ -1,3 +1,11 @@
-# Storage register
+# Mailer storage register
 
-Core owns dispatch and outbox records through Store; no cookies, browser storage or local files. Dispatch contains tenant, sender/recipient, subject, approved opaque payload reference, purpose, source, idempotency identity, expiry, status and provider reference. Outbox contains tenant, dispatch identity, revision, state and time only. Host persistence must enforce encryption, restricted access, tenant isolation and retention/holds; these are not yet implemented or verified. No raw MIME retained by core.
+Candidate synthetic-only development. No client storage, cookies, tracking or inbox.
+
+| Mechanism | Data and purpose | Isolation and access | Lifecycle |
+| --- | --- | --- | --- |
+| PostgreSQL dispatch | tenant, opaque ID, keyed idempotency identity, revision/state; AES-256-GCM sealed dispatch including sender, recipient, subject, opaque payload reference, purpose, source, expiry, attempts, route and correlation | scoped runtime pool, tenant RLS and server permissions; separate host-held keys | essential for custody and retries; retention/erasure and rotation not implemented; synthetic only |
+| PostgreSQL event | tenant, opaque dispatch/event IDs, revision/state, UTC observation, relay acknowledgement | same scope; immutable event body | essential for history/outbox; retention and legal holds pending |
+| SMTP provider | envelope, subject, approved text, correlation and technical reply | host-bound route, synthetic Mailpit or authenticated TLS; provider privacy and transfer review pending | provider custody/retention not inferred |
+
+No consent-dependent optional storage. Host determines lawful basis and notices; synthetic fixtures must contain no real personal data. Missing durable storage fails closed. Production is blocked by incomplete retention, key lifecycle and provider review.

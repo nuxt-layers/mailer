@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "artefact": "mailer",
+  "requirements": [
+    {
+      "id": "dispatch-store",
+      "kind": "database",
+      "port": "database",
+      "contract": "CONTRACT.md",
+      "compatibility": "PostgreSQL with transactions, scoped roles, RLS and atomic outbox; Desktop application-postgresql DB-01",
+      "optional": false,
+      "failureBehavior": "Refuse composition or affected operations; never substitute volatile state."
+    },
+    {
+      "id": "outbound-transport",
+      "kind": "mail-transport",
+      "port": "transport",
+      "contract": "CONTRACT.md",
+      "compatibility": "Approved SMTP/API transport; Desktop synthetic SMTP ML-01",
+      "optional": false,
+      "failureBehavior": "Reject invalid configuration; preserve uncertain submission and never blindly resend."
+    }
+  ]
+}

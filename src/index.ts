@@ -1,7 +1,7 @@
 export type State = 'queued' | 'attempting' | 'provider-accepted' | 'provider-rejected' | 'retryable' | 'outcome-unknown' | 'expired' | 'cancelled'
-export interface Caller { tenant: string; subject: string }
+export interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
 export interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
-export interface Dispatch { id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string }
+export interface Dispatch { id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
 export interface Event { id: string; tenant: string; dispatchId: string; revision: number; state: State; at: number; schemaVersion: 1 }
 export type Result = { kind: 'accepted'; reference: string } | { kind: 'rejected' | 'retryable' | 'unknown' }
 export interface Store {
@@ -10,11 +10,15 @@ export interface Store {
   get(tenant: string, id: string): Promise<Dispatch | undefined>
   // Compare-and-swap record and append event atomically; false on conflict.
   transition(previous: Dispatch, next: Dispatch, event: Event): Promise<boolean>
+  list(tenant: string, limit: number, failures: boolean): Promise<Dispatch[]>
+  history(tenant: string, id: string): Promise<Event[]>
+  pendingEvents(tenant: string, limit: number): Promise<Event[]>
+  acknowledgeEvent(tenant: string, id: string): Promise<void>
 }
-export interface Policy { route: string; maxAttempts: number; backoffMs: number }
+export interface Policy { route: string; version: string; maxAttempts: number; backoffMs: number }
 export interface Ports<E> {
   resolveCaller(context: E): Promise<Caller | undefined>
-  decide(caller: Caller, action: string, resource: string): Promise<boolean>
+  decide(caller: Caller, action: string, resource: string): Promise<{ allowed: boolean; reason: string }>
   // Must enforce sender, suppression, purpose, content approval, quotas and compulsory audit.
   eligibility(caller: Caller, instruction: Instruction): Promise<Policy | undefined>
   store: Store
@@ -23,6 +27,9 @@ export interface Ports<E> {
   submit(route: string, dispatch: Readonly<Dispatch>): Promise<Result>
   // Only authenticated, correlated evidence can establish definitive non-submission.
   reconcile(dispatch: Readonly<Dispatch>): Promise<Result>
+  // True only when the prior worker is known stopped and cannot still submit.
+  confirmQuiescent?(dispatch: Readonly<Dispatch>): Promise<boolean>
+  publish?(event: Readonly<Event>): Promise<boolean>
 }
 export class MailerError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'MailerError' }
@@ -47,20 +54,20 @@ function summary(d: Dispatch) {
 export function createMailer<E>(ports: Ports<E>) {
   async function caller(ctx: E, action: string, resource: string): Promise<Caller> {
     const c = await ports.resolveCaller(ctx)
-    if (!c || !token(c.tenant) || !token(c.subject) || await ports.decide(c, action, resource) !== true) reject('MAIL_DENIED')
+    if (!c || !token(c.tenantId) || !token(c.subjectId) || c.assurance == null || (await ports.decide(c, action, resource))?.allowed !== true) reject('MAIL_DENIED')
     return c
   }
   function now() { const t = ports.now(); if (!Number.isSafeInteger(t) || t < 0) reject('MAIL_CLOCK'); return t }
   function event(d: Dispatch): Event { return { id: d.id + ':' + d.revision, tenant: d.tenant, dispatchId: d.id, revision: d.revision, state: d.state, at: now(), schemaVersion: 1 } }
   async function policy(c: Caller, i: Instruction): Promise<Policy> {
     const p = await ports.eligibility(c, i)
-    if (!p || !token(p.route) || !Number.isInteger(p.maxAttempts) || p.maxAttempts < 1 || p.maxAttempts > 20 ||
+    if (!p || !token(p.route) || !token(p.version) || !Number.isInteger(p.maxAttempts) || p.maxAttempts < 1 || p.maxAttempts > 20 ||
         !Number.isSafeInteger(p.backoffMs) || p.backoffMs < 1000 || p.backoffMs > 86400000) reject('MAIL_BLOCKED')
     return p
   }
   async function load(c: Caller, id: string, revision?: number) {
-    const d = await ports.store.get(c.tenant, id)
-    if (!d || d.tenant !== c.tenant || d.id !== id) reject('MAIL_NOT_FOUND')
+    const d = await ports.store.get(c.tenantId, id)
+    if (!d || d.tenant !== c.tenantId || d.id !== id) reject('MAIL_NOT_FOUND')
     if (revision !== undefined && d.revision !== revision) reject('MAIL_CONFLICT')
     return d
   }
@@ -74,13 +81,53 @@ export function createMailer<E>(ports: Ports<E>) {
       const i = validate(input)
       const c = await caller(ctx, 'mailer.submit', i.source)
       if (i.expiresAt <= now()) reject('MAIL_EXPIRED')
-      await policy(c, i)
-      const d: Dispatch = { id: ports.id(), tenant: c.tenant, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now() }
+      const p = await policy(c, i)
+      const d: Dispatch = { id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), policyVersion: p.version }
+      if (!token(d.id)) reject('MAIL_INVALID_ID')
       return summary(await ports.store.insert(d, event(d)))
     },
     async getDispatch(ctx: E, id: string) {
       const c = await caller(ctx, 'mailer.read', id)
       return summary(await load(c, id))
+    },
+    async listDispatches(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.list', 'tenant')
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) reject('MAIL_INVALID')
+      const rows = await ports.store.list(c.tenantId, limit, false)
+      const visible = await Promise.all(rows.map(async d => d.tenant === c.tenantId && (await ports.decide(c, 'mailer.read', d.id))?.allowed === true ? summary(d) : undefined))
+      return visible.filter(x => x !== undefined)
+    },
+    async listFailures(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.list', 'tenant')
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) reject('MAIL_INVALID')
+      const rows = await ports.store.list(c.tenantId, limit, true)
+      const visible = await Promise.all(rows.map(async d => d.tenant === c.tenantId && (await ports.decide(c, 'mailer.read', d.id))?.allowed === true ? summary(d) : undefined))
+      return visible.filter(x => x !== undefined)
+    },
+    async getAttemptHistory(ctx: E, id: string) {
+      const c = await caller(ctx, 'mailer.read', id)
+      await load(c, id)
+      return ports.store.history(c.tenantId, id)
+    },
+    async recoverInterruptedAttempt(ctx: E, id: string, revision: number) {
+      const c = await caller(ctx, 'mailer.reconcile', id)
+      const d = await load(c, id, revision)
+      if (d.state !== 'attempting' || await ports.confirmQuiescent?.(d) !== true) reject('MAIL_STATE')
+      return summary(await move(d, { state: 'outcome-unknown' }))
+    },
+    async relay(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.relay', 'tenant')
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) reject('MAIL_INVALID')
+      if (!ports.publish) reject('MAIL_RELAY_UNAVAILABLE')
+      let acknowledged = 0
+      for (const e of await ports.store.pendingEvents(c.tenantId, limit)) {
+        if (e.tenant !== c.tenantId || (await ports.decide(c, 'mailer.publish', e.dispatchId))?.allowed !== true) continue
+        if (await ports.publish(e) === true) {
+          await ports.store.acknowledgeEvent(c.tenantId, e.id)
+          acknowledged++
+        }
+      }
+      return acknowledged
     },
     async cancelPendingDispatch(ctx: E, id: string, revision: number) {
       const c = await caller(ctx, 'mailer.cancel', id)
@@ -96,7 +143,7 @@ export function createMailer<E>(ports: Ports<E>) {
       if (d.nextAt > now()) reject('MAIL_NOT_DUE')
       const p = await policy(c, d.instruction)
       if (d.attempts >= p.maxAttempts) return summary(await move(d, { state: 'provider-rejected' }))
-      const a = await move(d, { state: 'attempting', route: p.route, attempts: d.attempts + 1, providerRef: undefined })
+      const a = await move(d, { state: 'attempting', route: p.route, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
       let result: Result
       try { result = await ports.submit(p.route, a) } catch { result = { kind: 'unknown' } }
       if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(a, { state: 'provider-accepted', providerRef: result.reference }))
@@ -111,7 +158,8 @@ export function createMailer<E>(ports: Ports<E>) {
       const c = await caller(ctx, 'mailer.reconcile', id)
       const d = await load(c, id, revision)
       if (d.state !== 'outcome-unknown') reject('MAIL_STATE')
-      const result = await ports.reconcile(d)
+      let result: Result
+      try { result = await ports.reconcile(d) } catch { return summary(d) }
       if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(d, { state: 'provider-accepted', providerRef: result.reference }))
       if (result?.kind === 'rejected') return summary(await move(d, { state: 'provider-rejected' }))
       // Definitive non-submission is required for retry; current eligibility is checked again at execution.
@@ -120,3 +168,7 @@ export function createMailer<E>(ports: Ports<E>) {
     }
   }
 }
+
+export { composeMailer, type Composition } from './compose.js'
+export { runMailerMigrations, type SqlPool, type DatabaseOptions } from './postgres.js'
+export { createSmtpTransport, type SmtpOptions } from './smtp.js'
