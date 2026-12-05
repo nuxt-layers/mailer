@@ -1,0 +1,236 @@
+export type State = 'queued' | 'attempting' | 'provider-accepted' | 'provider-rejected' | 'retryable' | 'outcome-unknown' | 'expired' | 'cancelled' | 'retry-exhausted'
+export interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
+export interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
+export interface Dispatch { id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
+export interface Event { id: string; tenant: string; dispatchId: string; revision: number; state: State; at: number; attempt: number; route?: string; policyVersion?: string; schemaVersion: 1 }
+export type Result = { kind: 'accepted'; reference: string } | { kind: 'rejected' | 'retryable' | 'unknown' }
+export type ControlKind = 'route' | 'recipient'
+export interface ControlState { revision: number; blocked: boolean }
+export interface ControlAssertion { tenantId: string; subjectId: string; action: string; resource: string; reason: string; expectedRevision: number; at: number }
+export interface Store {
+  // Atomic unique tenant/idempotency insert with event; mismatched instruction must reject.
+  insert(record: Dispatch, event: Event): Promise<Dispatch>
+  get(tenant: string, id: string): Promise<Dispatch | undefined>
+  // Compare-and-swap record and append event atomically; false on conflict.
+  transition(previous: Dispatch, next: Dispatch, event: Event): Promise<boolean>
+  list(tenant: string, limit: number, failures: boolean): Promise<Dispatch[]>
+  history(tenant: string, id: string): Promise<Event[]>
+  due(tenant: string, now: number, limit: number): Promise<Dispatch[]>
+  getControl(tenant: string, kind: ControlKind, target: string): Promise<ControlState>
+  changeControl(tenant: string, kind: ControlKind, target: string, expectedRevision: number, blocked: boolean, assertion: ControlAssertion): Promise<ControlState>
+  pendingEvents(tenant: string, limit: number): Promise<Event[]>
+  acknowledgeEvent(tenant: string, id: string): Promise<void>
+}
+export interface Policy { route: string; version: string; maxAttempts: number; backoffMs: number }
+export interface Ports<E> {
+  resolveCaller(context: E): Promise<Caller | undefined>
+  decide(caller: Caller, action: string, resource: string): Promise<{ allowed: boolean; reason: string }>
+  // Must enforce sender, suppression, purpose, content approval, quotas and compulsory audit.
+  eligibility(caller: Caller, instruction: Instruction): Promise<Policy | undefined>
+  store: Store
+  now(): number
+  id(): string
+  submit(route: string, dispatch: Readonly<Dispatch>): Promise<Result>
+  // Only authenticated, correlated evidence can establish definitive non-submission.
+  reconcile(dispatch: Readonly<Dispatch>): Promise<Result>
+  // True only when the prior worker is known stopped and cannot still submit.
+  confirmQuiescent?(dispatch: Readonly<Dispatch>): Promise<boolean>
+  publish?(event: Readonly<Event>): Promise<boolean>
+  // Independent compulsory control-evidence receipt, not a diagnostic log.
+  captureControl?(assertion: Readonly<ControlAssertion>): Promise<boolean>
+}
+export class MailerError extends Error {
+  constructor(readonly code: string) { super(code); this.name = 'MailerError' }
+}
+function reject(code: string): never { throw new MailerError(code) }
+function token(v: unknown, max = 256): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/u.test(v)
+}
+function address(v: unknown): v is string {
+  if (!token(v, 254) || !/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+$/u.test(v)) return false
+  const [local, domain] = v.split('@') as [string,string]
+  return local.length <= 64 && !local.startsWith('.') && !local.endsWith('.') && !local.includes('..') &&
+    domain.includes('.') && domain.split('.').every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u.test(label))
+}
+function validate(i: Instruction): Instruction {
+  if (!i || !address(i.sender) || !address(i.recipient) || !token(i.subject, 256) || /[\u2028\u2029]/u.test(i.subject) ||
+      !token(i.payloadRef) || !token(i.purpose) || !token(i.source) || !token(i.idempotencyKey) ||
+      !Number.isSafeInteger(i.expiresAt)) reject('MAIL_INVALID')
+  return { sender: i.sender, recipient: i.recipient, subject: i.subject, payloadRef: i.payloadRef,
+    purpose: i.purpose, source: i.source, idempotencyKey: i.idempotencyKey, expiresAt: i.expiresAt }
+}
+function summary(d: Dispatch) {
+  return { id: d.id, revision: d.revision, state: d.state, attempts: d.attempts, nextAt: d.nextAt }
+}
+export function createMailerCore<E>(ports: Ports<E>) {
+  async function caller(ctx: E, action: string, resource: string): Promise<Caller> {
+    try {
+      const c = await ports.resolveCaller(ctx)
+      if (!c || !token(c.tenantId) || !token(c.subjectId) || c.assurance == null || !token(resource) ||
+          (await ports.decide(c, action, resource))?.allowed !== true) reject('MAIL_DENIED')
+      return c
+    } catch { reject('MAIL_DENIED') }
+  }
+  function now() { const t = ports.now(); if (!Number.isSafeInteger(t) || t < 0) reject('MAIL_CLOCK'); return t }
+  function event(d: Dispatch): Event { return { id: d.id + ':' + d.revision, tenant: d.tenant, dispatchId: d.id, revision: d.revision, state: d.state, at: now(), attempt: d.attempts, route: d.route, policyVersion: d.policyVersion, schemaVersion: 1 } }
+  async function policy(c: Caller, i: Instruction): Promise<Policy> {
+    let p: Policy | undefined
+    try { p = await ports.eligibility(c, i) } catch { reject('MAIL_BLOCKED') }
+    if (!p || !token(p.route) || !token(p.version) || !Number.isInteger(p.maxAttempts) || p.maxAttempts < 1 || p.maxAttempts > 20 ||
+        !Number.isSafeInteger(p.backoffMs) || p.backoffMs < 1000 || p.backoffMs > 86400000) reject('MAIL_BLOCKED')
+    return p
+  }
+  async function load(c: Caller, id: string, revision?: number) {
+    if (!token(id) || (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1))) reject('MAIL_INVALID')
+    const d = await ports.store.get(c.tenantId, id)
+    if (!d || d.tenant !== c.tenantId || d.id !== id) reject('MAIL_NOT_FOUND')
+    if (revision !== undefined && d.revision !== revision) reject('MAIL_CONFLICT')
+    return d
+  }
+  async function move(d: Dispatch, patch: Partial<Dispatch>) {
+    const n = { ...d, ...patch, revision: d.revision + 1 }
+    if (!await ports.store.transition(d, n, event(n))) reject('MAIL_CONFLICT')
+    return n
+  }
+  function validLimit(limit: number) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) reject('MAIL_INVALID')
+  }
+  async function visible(c: Caller, rows: Dispatch[]) {
+    const results = await Promise.all(rows.map(async d => {
+      try { return d.tenant === c.tenantId && (await ports.decide(c, 'mailer.read', d.id))?.allowed === true ? summary(d) : undefined }
+      catch { return undefined }
+    }))
+    return results.filter(x => x !== undefined)
+  }
+  async function capture(c: Caller, action: string, resource: string, revision: number, reason: string) {
+    if (!Number.isSafeInteger(revision) || revision < 0 || !/^[A-Z0-9_.-]{1,64}$/.test(reason)) reject('MAIL_INVALID')
+    const assertion: ControlAssertion = { tenantId: c.tenantId, subjectId: c.subjectId!, action, resource,
+      reason, expectedRevision: revision, at: now() }
+    try { if (await ports.captureControl?.(assertion) !== true) reject('MAIL_AUDIT_REQUIRED') }
+    catch { reject('MAIL_AUDIT_REQUIRED') }
+    return assertion
+  }
+  async function routeControl(ctx: E, route: string, revision: number, blocked: boolean, reason: string) {
+    if (!token(route, 128)) reject('MAIL_INVALID')
+    const action = blocked ? 'mailer.pause-route' : 'mailer.resume-route'
+    const c = await caller(ctx, action, route)
+    const a = await capture(c, action, route, revision, reason)
+    return ports.store.changeControl(c.tenantId, 'route', route, revision, blocked, a)
+  }
+  return {
+    async getRouteControl(ctx: E, route: string) {
+      if (!token(route, 128)) reject('MAIL_INVALID')
+      const c = await caller(ctx, 'mailer.read-route', route)
+      return ports.store.getControl(c.tenantId, 'route', route)
+    },
+    async pauseTransportRoute(ctx: E, route: string, revision: number, reason: string) {
+      return routeControl(ctx, route, revision, true, reason)
+    },
+    async resumeTransportRoute(ctx: E, route: string, revision: number, reason: string) {
+      return routeControl(ctx, route, revision, false, reason)
+    },
+    async applySuppression(ctx: E, recipient: string, revision: number, reason: string) {
+      if (!address(recipient)) reject('MAIL_INVALID')
+      // Access and audit use a tenant-scoped resource, never a recipient address.
+      const c = await caller(ctx, 'mailer.suppress', 'recipient-suppression')
+      const a = await capture(c, 'mailer.suppress', 'recipient-suppression', revision, reason)
+      return ports.store.changeControl(c.tenantId, 'recipient', recipient, revision, true, a)
+    },
+    async listDue(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.list-due', 'tenant')
+      validLimit(limit)
+      return visible(c, await ports.store.due(c.tenantId, now(), limit))
+    },
+    async submitMail(ctx: E, input: Instruction) {
+      const i = validate(input)
+      if (![i.sender,i.recipient].every(a => /@(?:[a-z0-9-]+\.)+test$/i.test(a))) reject('MAIL_SYNTHETIC_ONLY')
+      const c = await caller(ctx, 'mailer.submit', i.source)
+      if (i.expiresAt <= now()) reject('MAIL_EXPIRED')
+      const p = await policy(c, i)
+      const d: Dispatch = { id: ports.id(), tenant: c.tenantId, instruction: i, revision: 1, state: 'queued', attempts: 0, nextAt: now(), route: p.route, policyVersion: p.version }
+      if (!token(d.id)) reject('MAIL_INVALID_ID')
+      return summary(await ports.store.insert(d, event(d)))
+    },
+    async getDispatch(ctx: E, id: string) {
+      const c = await caller(ctx, 'mailer.read', id)
+      return summary(await load(c, id))
+    },
+    async listDispatches(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.list', 'tenant')
+      validLimit(limit)
+      return visible(c, await ports.store.list(c.tenantId, limit, false))
+    },
+    async listFailures(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.list', 'tenant')
+      validLimit(limit)
+      return visible(c, await ports.store.list(c.tenantId, limit, true))
+    },
+    async getAttemptHistory(ctx: E, id: string) {
+      const c = await caller(ctx, 'mailer.read', id)
+      await load(c, id)
+      return (await ports.store.history(c.tenantId, id)).filter(e => e.tenant === c.tenantId && e.dispatchId === id)
+    },
+    async recoverInterruptedAttempt(ctx: E, id: string, revision: number, reason: string) {
+      const c = await caller(ctx, 'mailer.reconcile', id)
+      const d = await load(c, id, revision)
+      if (d.state !== 'attempting' || await ports.confirmQuiescent?.(d) !== true) reject('MAIL_STATE')
+      await capture(c, 'mailer.recover-interrupted', id, revision, reason)
+      return summary(await move(d, { state: 'outcome-unknown' }))
+    },
+    async relay(ctx: E, limit = 50) {
+      const c = await caller(ctx, 'mailer.relay', 'tenant')
+      validLimit(limit)
+      if (!ports.publish) reject('MAIL_RELAY_UNAVAILABLE')
+      let acknowledged = 0
+      for (const e of await ports.store.pendingEvents(c.tenantId, limit)) {
+        if (e.tenant !== c.tenantId || (await ports.decide(c, 'mailer.publish', e.dispatchId))?.allowed !== true) continue
+        if (await ports.publish(e) === true) {
+          await ports.store.acknowledgeEvent(c.tenantId, e.id)
+          acknowledged++
+        }
+      }
+      return acknowledged
+    },
+    async cancelPendingDispatch(ctx: E, id: string, revision: number) {
+      const c = await caller(ctx, 'mailer.cancel', id)
+      const d = await load(c, id, revision)
+      if (d.state !== 'queued' && d.state !== 'retryable') reject('MAIL_STATE')
+      return summary(await move(d, { state: 'cancelled' }))
+    },
+    async dispatchPending(ctx: E, id: string, revision: number) {
+      const c = await caller(ctx, 'mailer.execute', id)
+      const d = await load(c, id, revision)
+      if (d.state !== 'queued' && d.state !== 'retryable') reject('MAIL_STATE')
+      if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
+      if (d.nextAt > now()) reject('MAIL_NOT_DUE')
+      const p = await policy(c, d.instruction)
+      if (p.route !== d.route) reject('MAIL_ROUTE_CHANGED')
+      if (d.instruction.expiresAt <= now()) return summary(await move(d, { state: 'expired' }))
+      if (d.attempts >= p.maxAttempts) return summary(await move(d, { state: 'retry-exhausted' }))
+      const a = await move(d, { state: 'attempting', route: p.route, policyVersion: p.version, attempts: d.attempts + 1, providerRef: undefined })
+      if (a.instruction.expiresAt <= now()) return summary(await move(a, { state: 'expired' }))
+      let result: Result
+      try { result = await ports.submit(p.route, a) } catch { result = { kind: 'unknown' } }
+      if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(a, { state: 'provider-accepted', providerRef: result.reference }))
+      if (result?.kind === 'rejected') return summary(await move(a, { state: 'provider-rejected' }))
+      if (result?.kind === 'retryable') {
+        const nextAt = now() + Math.min(86400000, p.backoffMs * 2 ** (a.attempts - 1))
+        return summary(await move(a, { state: a.attempts >= p.maxAttempts ? 'retry-exhausted' : nextAt >= a.instruction.expiresAt ? 'expired' : 'retryable', nextAt }))
+      }
+      return summary(await move(a, { state: 'outcome-unknown' }))
+    },
+    async reconcileAttempt(ctx: E, id: string, revision: number, reason: string) {
+      const c = await caller(ctx, 'mailer.reconcile', id)
+      const d = await load(c, id, revision)
+      if (d.state !== 'outcome-unknown') reject('MAIL_STATE')
+      await capture(c, 'mailer.reconcile', id, revision, reason)
+      let result: Result
+      try { result = await ports.reconcile(d) } catch { return summary(d) }
+      if (result?.kind === 'accepted' && token(result.reference)) return summary(await move(d, { state: 'provider-accepted', providerRef: result.reference }))
+      if (result?.kind === 'rejected') return summary(await move(d, { state: 'provider-rejected' }))
+      // Definitive non-submission is required for retry; current eligibility is checked again at execution.
+      if (result?.kind === 'retryable') return summary(await move(d, { state: 'retryable', nextAt: now() }))
+      return summary(d)
+    }
+  }
+}

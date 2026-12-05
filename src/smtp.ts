@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { MailerError, type Dispatch, type Result } from './index.js'
+import { MailerError, type Dispatch, type Result } from './core.js'
 const require = createRequire(import.meta.url)
 interface SmtpClient {
   sendMail(message: Record<string, unknown>): Promise<{ accepted?: unknown[]; rejected?: unknown[] }>
@@ -42,7 +43,7 @@ export function createSmtpTransport(o: SmtpOptions) {
       try { text = await o.resolveText(d) } catch { return { kind: 'retryable' } }
       if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text,'utf8') > 256*1024 || text.includes('\u0000')) return { kind: 'rejected' }
       // Correlation identifier is locally generated, not a remote delivery receipt.
-      const id = '<' + Buffer.from(JSON.stringify([d.tenant,d.id,d.attempts])).toString('base64url') + '@mailer.invalid>'
+      const id = '<' + createHash('sha256').update(JSON.stringify([d.tenant,d.id,d.attempts])).digest('hex') + '@mailer.invalid>'
       if (id.length > 900) return { kind: 'rejected' }
       try {
         const result = await transport.sendMail({
