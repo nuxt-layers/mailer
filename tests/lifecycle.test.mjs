@@ -72,3 +72,19 @@ test('direct mode makes one attempt and never queues automatic retry',async()=>{
   await assert.rejects(s.dispatchPending('tenant-a',d.id,d.revision),{code:'MAIL_MODE'})
   assert.equal(f.calls(),1)
 })
+
+test('stale approved policy and high-risk admission without evidence fail closed',async()=>{
+  const f=fixture()
+  f.ports.eligibility=async()=>({route:'synthetic',version:'1',maxAttempts:2,backoffMs:1000,risk:'routine',approvedUntil:999,retentionMs:60000,limits:{admissionsPerMinute:20,attemptsPerMinute:20,maxParallel:2,failureThreshold:3,cooldownMs:1000}})
+  await assert.rejects(f.service.submitMail('tenant-a',instruction),{code:'MAIL_BLOCKED'})
+  const g=fixture()
+  const policy=await g.ports.eligibility()
+  g.ports.eligibility=async()=>({...policy,risk:'high'})
+  g.ports.captureControl=async()=>false
+  await assert.rejects(g.service.submitMail('tenant-a',instruction),{code:'MAIL_AUDIT_REQUIRED'})
+  assert.equal(g.calls(),0)
+})
+test('early erasure cannot proceed without authoritative privacy decision',async()=>{
+  const f=fixture(),s=f.service,d=await s.submitMail('tenant-a',instruction)
+  assert.deepEqual(await s.eraseDispatch('tenant-a',d.id,d.revision,'PRIVACY_REQUEST'),{state:'blocked',id:d.id})
+})

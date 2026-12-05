@@ -1,4 +1,4 @@
-import type { Caller, Instruction, Policy, Ports } from './core.js'
+import { MailerError, type Caller, type Instruction, type Policy, type Ports } from './core.js'
 
 /** Structural subset of Authentication's published AuthenticatedPrincipal. */
 export interface IamPrincipal {
@@ -62,7 +62,7 @@ export function createConfigurationEligibility<T>(o: {
   approvePurpose(c:Caller,i:Instruction,p:Policy):Promise<boolean>
 }): Ports<unknown>['eligibility'] {
   const keys=[...o.keys]
-  if (!keys.length||keys.length>32||keys.some(k=>!/^mailer\.[a-zA-Z0-9_.-]{1,100}$/.test(k))) throw Error('MAIL_POLICY_CONFIG')
+  if (!keys.length||keys.length>32||keys.some(k=>!/^mailer\.[a-zA-Z0-9_.-]{1,100}$/.test(k))) throw new MailerError('MAIL_POLICY_CONFIG')
   return async (c,i)=>{
     try {
       if (await o.approveRead(c,i)!==true) return

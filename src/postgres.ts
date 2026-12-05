@@ -197,6 +197,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     const keyRole=(await c.query(`SELECT pg_has_role(current_user,relowner,'MEMBER') AS owns,
       has_table_privilege(current_user,oid,'UPDATE') AS writable FROM pg_class WHERE oid=to_regclass($1)`,[o.schema+'.key_policy'])).rows[0]
     if (!keyRole || keyRole.owns !== false || keyRole.writable !== false) throw new MailerError('MAIL_DATABASE_ROLE')
+    await c.query(`SELECT delivery_mode,retention_until,key_id,route,sealed FROM ${s}.dispatch LIMIT 0`)
     for (const t of ['dispatch','event','evidence','control','control_history','tombstone','hold','hold_history','quota','circuit']) {
       const check = await c.query(`SELECT relrowsecurity, relforcerowsecurity,
         pg_has_role(current_user,relowner,'MEMBER') AS owns FROM pg_class
@@ -291,6 +292,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     },
     async transition(previous,next,e) {
       if (previous.tenant !== next.tenant || previous.id !== next.id || next.revision !== previous.revision+1 ||
+          previous.retentionUntil !== next.retentionUntil || previous.route !== next.route ||
           previous.deliveryMode !== next.deliveryMode || JSON.stringify(previous.instruction) !== JSON.stringify(next.instruction)) throw new MailerError('MAIL_CONFLICT')
       return scoped(previous.tenant,async c => {
         await lockControls(c,next.tenant)
@@ -422,7 +424,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
         const d = open(row.rows[0])
         const seq = await c.query(`SELECT COALESCE(max(revision),0)+1 AS next FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2`,[e.tenantId,e.dispatchId])
         const revision = Number(seq.rows[0]?.next)
-        if (!Number.isSafeInteger(revision) || revision < 1 || revision > 2147483647) throw new MailerError('MAIL_EVIDENCE_CONFLICT')
+        if (!Number.isSafeInteger(revision) || revision < 1 || revision > 256) throw new MailerError('MAIL_EVIDENCE_CONFLICT')
         const evidence: ProviderEvidence = { id, dispatchId:e.dispatchId, route:e.route, attempt:e.attempt, kind:e.kind,
           revision, sourceAt:e.sourceAt, observedAt, verification:'verified-by-host-port' }
         await c.query(`INSERT INTO ${s}.evidence(tenant,id,dispatch_id,revision,attempt,kind,fingerprint,body)
@@ -440,7 +442,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       return scoped(tenant,async c=>{
         const r=await c.query(`SELECT kind,id FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2 AND attempt=$3
           AND kind IN ('provider-rejected','provider-accepted','reported-delivered','bounced','complained')
-          ORDER BY revision`,[tenant,id,attempt])
+          ORDER BY revision LIMIT 256`,[tenant,id,attempt])
         if (r.rows.some(x=>x.kind==='provider-rejected')) return {kind:'unknown'}
         const positive=r.rows.find(x=>['provider-accepted','reported-delivered','bounced','complained'].includes(String(x.kind)))
         return positive?{kind:'accepted',reference:'evidence:'+String(positive.id)}:{kind:'unknown'}

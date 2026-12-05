@@ -12,14 +12,16 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./operator": "./ui/MailerOperator.vue"
+    "./operator": "./ui/MailerOperator.vue",
+    "./tailwind.css": "./tailwind.css"
   },
   "files": [
     "dist",
     "CONTRACT.md",
     "STORAGE-REGISTER.md",
     "infrastructure-requirements.json",
-    "ui"
+    "ui",
+    "tailwind.css"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -19,7 +19,7 @@ jobs:
       - name: Verify reproducible compiled exports
         run: |
           npm exec --yes --package=corepack@0.36.0 -- corepack pnpm build
-          git ls-files --error-unmatch dist/index.js dist/index.d.ts dist/core.js dist/core.d.ts dist/postgres.js dist/postgres.d.ts dist/smtp.js dist/smtp.d.ts dist/compose.js dist/compose.d.ts
+          git ls-files --error-unmatch dist/index.js dist/index.d.ts dist/core.js dist/core.d.ts dist/postgres.js dist/postgres.d.ts dist/smtp.js dist/smtp.d.ts dist/compose.js dist/compose.d.ts dist/governance.js dist/governance.d.ts dist/signed-evidence.js dist/signed-evidence.d.ts
           git diff --exit-code -- dist
           test -z "$(git status --porcelain -- dist)"
       - run: npm exec --yes --package=corepack@0.36.0 -- corepack pnpm test
