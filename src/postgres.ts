@@ -35,11 +35,23 @@ async function transaction<T>(pool: SqlPool, work: (client: SqlClient) => Promis
     throw new MailerError('MAIL_STORE_UNAVAILABLE')
   } finally { client.release(discard) }
 }
-export async function runMailerMigrations(pool: SqlPool, schema: string, runtimeRole: string) {
+function validKeyId(id: string) {
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id)) throw new MailerError('MAIL_DATABASE_CONFIG')
+}
+export async function runMailerMigrations(pool: SqlPool, schema: string, runtimeRole: string, initialKeyId: string) {
+  validKeyId(initialKeyId)
   const s = identifier(schema), role = identifier(runtimeRole)
   await transaction(pool, async c => {
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['mailer-migrations:' + schema])
     // Infrastructure allocates schema and scoped roles; this migration does not provision them.
+    await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',['mailer-key:'+schema])
+    await c.query(`CREATE TABLE IF NOT EXISTS ${s}.key_policy (singleton boolean PRIMARY KEY CHECK(singleton), active_id text NOT NULL, schema_version integer NOT NULL)`)
+    await c.query(`INSERT INTO ${s}.key_policy(singleton,active_id,schema_version) VALUES(true,$1,2) ON CONFLICT(singleton) DO NOTHING`,[initialKeyId])
+    const installed=(await c.query(`SELECT schema_version FROM ${s}.key_policy WHERE singleton`)).rows[0]
+    if (installed?.schema_version !== 2) throw new MailerError('MAIL_DATABASE_CONFIG')
+    await c.query(`REVOKE ALL ON ${s}.key_policy FROM PUBLIC`)
+    await c.query(`REVOKE ALL ON ${s}.key_policy FROM ${role}`)
+    await c.query(`GRANT SELECT ON ${s}.key_policy TO ${role}`)
     await c.query(`CREATE TABLE IF NOT EXISTS ${s}.dispatch (
       tenant text NOT NULL, id text NOT NULL, identity text NOT NULL,
       revision integer NOT NULL CHECK(revision > 0), state text NOT NULL, next_at bigint NOT NULL, retention_until bigint NOT NULL, route text NOT NULL,
@@ -115,6 +127,17 @@ export async function runMailerMigrations(pool: SqlPool, schema: string, runtime
     await c.query(`GRANT SELECT, INSERT, UPDATE(failures,open_until) ON ${s}.circuit TO ${role}`)
   })
 }
+/** Operator-only activation using the separate migration credential; never expose via application HTTP. */
+export async function activateMailerEncryptionKey(pool: SqlPool,schema: string,expectedId: string,nextId: string) {
+  validKeyId(expectedId); validKeyId(nextId)
+  if (expectedId===nextId) throw new MailerError('MAIL_DATABASE_CONFIG')
+  const s=identifier(schema)
+  await transaction(pool,async c=>{
+    await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',['mailer-key:'+schema])
+    const r=await c.query(`UPDATE ${s}.key_policy SET active_id=$2 WHERE singleton AND active_id=$1 AND schema_version=2`,[expectedId,nextId])
+    if (r.rowCount!==1) throw new MailerError('MAIL_CONFLICT')
+  })
+}
 export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
   const s = identifier(o.schema)
   identifier(o.runtimeRole)
@@ -122,7 +145,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
       Buffer.from(o.encryptionKey).equals(Buffer.from(o.identityKey))) throw new MailerError('MAIL_DATABASE_CONFIG')
   const encryptionKey = Buffer.from(o.encryptionKey), identityKey = Buffer.from(o.identityKey)
   const activeKeyId = o.encryptionKeyId
-  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(activeKeyId)) throw new MailerError('MAIL_DATABASE_CONFIG')
+  validKeyId(activeKeyId)
   const keys = new Map<string,Buffer>([[activeKeyId,encryptionKey]])
   for (const [id,key] of Object.entries(o.previousEncryptionKeys ?? {})) {
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id) || keys.has(id) || key.byteLength !== 32 ||
@@ -153,8 +176,14 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     .update(JSON.stringify([d.tenant,d.instruction.idempotencyKey])).digest('hex')
   const controlKey = (tenant: string, kind: ControlKind, target: string) => createHmac('sha256',identityKey)
     .update(JSON.stringify(['control',tenant,kind,kind === 'recipient' ? target.toLowerCase() : target])).digest('hex')
+  async function keyPolicy(c: SqlClient) {
+    await c.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))',['mailer-key:'+o.schema])
+    const row=(await c.query(`SELECT active_id,schema_version FROM ${s}.key_policy WHERE singleton`)).rows[0]
+    if (row?.active_id !== activeKeyId || row.schema_version !== 2) throw new MailerError('MAIL_KEY_POLICY')
+  }
   async function scoped<T>(tenant: string, work: (c: SqlClient) => Promise<T>) {
     return transaction(o.pool, async c => {
+      await keyPolicy(c)
       await c.query("SELECT set_config('mailer.tenant',$1,true)",[tenant])
       return work(c)
     })
@@ -164,6 +193,10 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     const role = r.rows[0]
     if (!role || role.role !== o.runtimeRole || role.rolsuper !== false || role.rolbypassrls !== false ||
         role.rolcreaterole !== false || role.rolcreatedb !== false) throw new MailerError('MAIL_DATABASE_ROLE')
+    await keyPolicy(c)
+    const keyRole=(await c.query(`SELECT pg_has_role(current_user,relowner,'MEMBER') AS owns,
+      has_table_privilege(current_user,oid,'UPDATE') AS writable FROM pg_class WHERE oid=to_regclass($1)`,[o.schema+'.key_policy'])).rows[0]
+    if (!keyRole || keyRole.owns !== false || keyRole.writable !== false) throw new MailerError('MAIL_DATABASE_ROLE')
     for (const t of ['dispatch','event','evidence','control','control_history','tombstone','hold','hold_history','quota','circuit']) {
       const check = await c.query(`SELECT relrowsecurity, relforcerowsecurity,
         pg_has_role(current_user,relowner,'MEMBER') AS owns FROM pg_class
@@ -197,7 +230,7 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     await consumeQuota(c,d.tenant,'attempt','tenant',at,d.limits.attemptsPerMinute)
   }
   async function finishAttempt(c: SqlClient,previous: Dispatch,next: Dispatch,at: number) {
-    if (previous.state !== 'attempting' || next.state === 'attempting' || next.state === 'expired') return
+    if (previous.state !== 'attempting' || next.state === 'attempting' || next.state === 'expired' || next.state === 'policy-blocked') return
     const route=previous.route!
     const status=await circuitStatus(c,previous.tenant,route)
     // Permanent recipient rejection is not evidence of a provider outage.
@@ -276,12 +309,18 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     },
     async list(tenant,limit,failures) {
       return scoped(tenant,async c => (await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1
-        AND (NOT $3::boolean OR state IN ('retryable','outcome-unknown','provider-rejected','retry-exhausted','expired','attempting'))
+        AND (NOT $3::boolean OR state IN ('retryable','outcome-unknown','provider-rejected','retry-exhausted','expired','policy-blocked','attempting'))
         ORDER BY id LIMIT $2`,[tenant,limit,failures])).rows.map(open))
     },
     async due(tenant,now,limit) {
       return scoped(tenant,async c => (await c.query(`SELECT * FROM ${s}.dispatch WHERE tenant=$1
         AND state IN ('queued','retryable') AND next_at <= $2 ORDER BY next_at,id LIMIT $3`,[tenant,now,limit])).rows.map(open))
+    },
+    async getErasure(tenant,id) {
+      return scoped(tenant,async c=>{
+        const row=(await c.query(`SELECT erased_at FROM ${s}.tombstone WHERE tenant=$1 AND id=$2`,[tenant,id])).rows[0]
+        return row?{erasedAt:Number(row.erased_at)}:undefined
+      })
     },
     async getHold(tenant,id) { return scoped(tenant,c=>holdState(c,tenant,id)) },
     async changeHold(tenant,id,expected,held,assertion) {
@@ -396,6 +435,16 @@ export async function createPostgresStore(o: DatabaseOptions): Promise<Store> {
     async getEvidence(tenant,dispatchId) {
       return scoped(tenant,async c => (await c.query(`SELECT body FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2
         ORDER BY revision LIMIT 256`,[tenant,dispatchId])).rows.map(r=>r.body as ProviderEvidence))
+    },
+    async evidenceOutcome(tenant,id,attempt) {
+      return scoped(tenant,async c=>{
+        const r=await c.query(`SELECT kind,id FROM ${s}.evidence WHERE tenant=$1 AND dispatch_id=$2 AND attempt=$3
+          AND kind IN ('provider-rejected','provider-accepted','reported-delivered','bounced','complained')
+          ORDER BY revision`,[tenant,id,attempt])
+        if (r.rows.some(x=>x.kind==='provider-rejected')) return {kind:'unknown'}
+        const positive=r.rows.find(x=>['provider-accepted','reported-delivered','bounced','complained'].includes(String(x.kind)))
+        return positive?{kind:'accepted',reference:'evidence:'+String(positive.id)}:{kind:'unknown'}
+      })
     },
     async pendingEvents(tenant,limit) {
       return scoped(tenant,async c => (await c.query(`SELECT body FROM ${s}.event WHERE tenant=$1 AND NOT relayed

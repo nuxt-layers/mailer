@@ -16,6 +16,26 @@ export interface SmtpOptions {
   auth?: { user: string; pass: string }
   /** Resolve immutable, approved text only. Never dereference arbitrary URLs or paths. */
   resolveText(dispatch: Readonly<Dispatch>): Promise<string>
+  /** Explicit opt-in to inspect the local synthetic mailbox (never production). */
+  inspectMailpit?: boolean
+}
+export function messageIdentity(tenant: string,id: string,attempt: number) {
+  return createHash('sha256').update(JSON.stringify([tenant,id,attempt])).digest('hex')+'@mailer.invalid'
+}
+async function boundedJson(response: Response): Promise<unknown> {
+  if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('application/json')) throw new Error()
+  const reader=response.body.getReader(), parts: Uint8Array[]=[]
+  let bytes=0
+  try {
+    for (;;) {
+      const {done,value}=await reader.read()
+      if (done) break
+      bytes+=value.byteLength
+      if (bytes>262144) throw new Error()
+      parts.push(value)
+    }
+    return JSON.parse(Buffer.concat(parts).toString('utf8'))
+  } finally { await reader.cancel().catch(()=>{}); reader.releaseLock() }
 }
 export function createSmtpTransport(o: SmtpOptions) {
   const synthetic = o.mode === 'synthetic-desktop'
@@ -43,7 +63,7 @@ export function createSmtpTransport(o: SmtpOptions) {
       try { text = await o.resolveText(d) } catch { return { kind: 'retryable' } }
       if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text,'utf8') > 256*1024 || text.includes('\u0000')) return { kind: 'rejected' }
       // Correlation identifier is locally generated, not a remote delivery receipt.
-      const id = '<' + createHash('sha256').update(JSON.stringify([d.tenant,d.id,d.attempts])).digest('hex') + '@mailer.invalid>'
+      const id = '<' + messageIdentity(d.tenant,d.id,d.attempts) + '>'
       if (id.length > 900) return { kind: 'rejected' }
       try {
         const result = await transport.sendMail({
@@ -65,7 +85,23 @@ export function createSmtpTransport(o: SmtpOptions) {
         return { kind: 'unknown' }
       }
     },
-    // SMTP alone has no authoritative status query. Never infer non-submission.
-    async reconcile(): Promise<Result> { return { kind: 'unknown' } }
+    // Positive synthetic Mailpit custody only. Absence, duplicate, malformed or inaccessible evidence stays unknown.
+    async reconcile(d: Readonly<Dispatch>): Promise<Result> {
+      if (!synthetic || o.inspectMailpit !== true || d.route !== route || d.attempts<1) return {kind:'unknown'}
+      const id=messageIdentity(d.tenant,d.id,d.attempts)
+      try {
+        const url=new URL('http://'+o.host+':8025/api/v1/search')
+        url.searchParams.set('query','message-id:'+id)
+        url.searchParams.set('limit','2')
+        const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(5000),headers:{Accept:'application/json'}})
+        const data=await boundedJson(response) as {messages?: {MessageID?:string;From?:{Address?:string};To?:{Address?:string}[]}[];messages_count?:number}
+        if (data.messages_count!==1 || !Array.isArray(data.messages) || data.messages.length!==1) return {kind:'unknown'}
+        const m=data.messages[0]
+        const matching=m?.MessageID===id || m?.MessageID==='<'+id+'>'
+        if (!matching || m.From?.Address!==d.instruction.sender || m.To?.length!==1 ||
+            m.To[0]?.Address!==d.instruction.recipient) return {kind:'unknown'}
+        return {kind:'accepted',reference:'<'+id+'>'}
+      } catch { return {kind:'unknown'} }
+    }
   }
 }
