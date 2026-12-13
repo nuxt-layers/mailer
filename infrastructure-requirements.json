@@ -16,7 +16,7 @@
       "kind": "mail-transport",
       "port": "transport",
       "contract": "CONTRACT.md",
-      "compatibility": "Approved SMTP/API transport; Desktop synthetic SMTP ML-01",
+      "compatibility": "Approved provider-neutral SMTP/API transport; current candidate Desktop synthetic SMTP ML-01 only. Future separately authorised live reference: Zoho CPaaS, port 587 mandatory STARTTLS, isolated credentials and recipient restriction for acceptance; actual provider compatibility and activation pending.",
       "optional": false,
       "failureBehavior": "Reject invalid configuration; preserve uncertain submission and never blindly resend."
     }
