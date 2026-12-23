@@ -964,3 +964,34 @@ Codes: `MAIL_ALLOWED`, `MAIL_AUDIT_REQUIRED`, `MAIL_BLOCKED`, `MAIL_CAPACITY`, `
 - **Cancellation and pause do not unsend.**
 - **Erasure does not reach providers or backups.** Their owners act separately.
 - **The keys are yours.** Losing the encryption key loses the payloads; changing the identity key breaks deduplication and suppression.
+
+
+## Privacy selected direct notice binding (target, additive)
+
+Direct mail is an optional selected channel. The owner-provided adapter projects notice-intake onto Mailer v2 submitMail/getDispatch; it binds a qualified recipient and approved rendered content from the designated source/contact/template ports, not an arbitrary address from a client or an invented Profile directory. The adapter receives authoritative address, approved sender, locale/content reference and purpose/source/expiry through those source-owned bindings, and supplies the exact MailInstruction with the original key. No new Mailer template, recipient directory or routing engine. Match dispatch source/version and scope; queued/attempting/retryable map pending, provider-accepted maps accepted, independently adjudicated reported-delivered maps delivered (never human receipt), terminal confirmed rejection maps failed, disputed/uncertain map unknown. Return exact dispatch ref and matching evidence, re-read existing dispatch under original identity rather than blind resend. Mailer v1 remains synthetic-only. Live target mode needs qualified provider, suppression, transfer, retention and privacy constraints; no target signature authorises live mail until deployment acceptance.
+
+The following structural types are owned by this provider's public contract and need no reverse dependency on Privacy. Bind the declared facet to Privacy's matching consumer port. No context field is a credential: re-establish and check registered caller/workload, precise purpose, scope, resource, revision and expiry at the provider boundary. Reference revision is source-owned and opaque; UTC time is canonical. A verified result establishes only the observed provider fact (including verified negative states); expired, incomplete or contradictory results cannot support positive downstream use. All proposed exports are target specifications and do not claim implementation, operational acceptance or release. Existing signatures and compatibility versions remain unchanged; no alternate production fallback.
+
+```ts
+export namespace PrivacyBinding {
+  export type Identifier = string
+  export type Instant = string
+  export type Scope = { installationId: Identifier; kind: 'installation' }
+    | { installationId: Identifier; kind: 'tenant'; tenantId: Identifier; ownerGroupId: Identifier }
+  export type SourceRef = { owner: string; type: string; id: Identifier; scope: Scope; revision?: string }
+  export type Authority = { scope: Scope; controller: SourceRef; actor: SourceRef;
+    purpose: string; assurance?: SourceRef; correlationId: Identifier; deadline: Instant;
+    kind: 'person'|'representative'|'guest'|'workload'|'public-intake'; proof?: SourceRef }
+  export type ExternalResult<T> = { status:'verified'; value:T; source:SourceRef;
+    observedAt:Instant; validUntil:Instant; revision:string } |
+    { status:'refused'|'unknown'|'unavailable'; code:string }
+  export type NoticeIntent = {key:string; recipient:SourceRef; template:SourceRef; target:SourceRef; expiresAt:Instant; locale:string}
+  export type NoticeStatus = {attempt:SourceRef; state:'accepted'|'delivered'|'pending'|'failed'|'unknown'; evidence?:SourceRef}
+  export interface PrivacyNoticePort {
+    request(c:Authority, x:NoticeIntent):Promise<ExternalResult<NoticeStatus>>
+    status(c:Authority, attempt:SourceRef):Promise<ExternalResult<NoticeStatus>>
+  }
+}
+```
+
+The composed provider exposes the matching PrivacyBinding interface via its server-only `privacy` facet (or typed binding adapter for direct-source composition). Only authorised registered owner operations are admitted. Provider-specific data and receipts remain provider-owned; mapping must preserve all negative and uncertain outcomes. Independent substitutes assert exact reference/scope/identity, refusal, stale/unknown evidence and idempotency where applicable; production activation requires accepted compatible implementation and evidence.
