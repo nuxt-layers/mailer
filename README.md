@@ -31,6 +31,7 @@ Mailer depends on the platform's identity and access, configuration and clock ca
 - [Public contract](CONTRACT.md)
 - [Storage register](STORAGE-REGISTER.md)
 - [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
 - [Changes](CHANGELOG.md)
 - [Resources](RESOURCES.md)
 - [Licence](LICENSE)

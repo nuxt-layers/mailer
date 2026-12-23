@@ -243,6 +243,11 @@
       "purpose": "Authenticated provider evidence"
     },
     {
+      "port": "privacy",
+      "optional": true,
+      "purpose": "Binds the Privacy notice facet to submitMail and getDispatch"
+    },
+    {
       "port": "deliver",
       "optional": true,
       "purpose": "Event custody"
@@ -257,6 +262,10 @@
     "composition": "composeMailer({ contractVersion: 2 })",
     "nuxtModule": "@nuxt-layers/mailer/nuxt",
     "mailPort": "createMailPort",
-    "migrations": "runMailerMigrations"
-  }
+    "migrations": "runMailerMigrations",
+    "privacyNotice": "MailerService.privacy implements PrivacyBinding.PrivacyNoticePort"
+  },
+  "providesPorts": [
+    "PrivacyNoticePort"
+  ]
 }

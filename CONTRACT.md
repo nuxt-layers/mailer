@@ -11,6 +11,7 @@
 | Transport | Synthetic SMTP to Mailpit, or a synthetic adapter | Authenticated TLS SMTP and live provider adapters |
 | Recovery and controls | Retry, reconciliation, circuit, suppression, holds, erasure, key rotation | `retryDispatch`, `closeUnresolved`, `releaseSuppression`, export, summary, retry jitter |
 | Integration | Host-supplied `eligibility` policy; IAM and Configuration bridges | Declared settings, permissions, error catalogue, content, constraint and accountability ports |
+| Privacy | None | Notice facet ([§4.9](#49-privacy-notice-binding)) |
 | HTTP and screens | No routes; one optional operator component | `./nuxt` entry, protected HTTP API, operator workspace, help and message catalogues |
 | Verification | No independent acceptance | All of [§7.5](#75-acceptance-requirements) |
 
@@ -86,6 +87,7 @@ interface MailerComposition<E> {
   procedures?: MailerProceduresPort
   liveAllowlist?(route: string): Promise<readonly string[]>
   confirmQuiescent?(attempt: AttemptContext): Promise<boolean>   // true only if the old worker cannot still submit
+  privacy?: MailerPrivacyBinding<E>                    // §4.9
   verifyProviderEvidence?: MailerEvidenceVerifier      // §3.7
   deliver?(event: MailerEvent): Promise<boolean>
   diagnostics?(record: MailerDiagnostic): void
@@ -215,6 +217,7 @@ Every port is required unless marked. A port that throws, times out or returns a
 | `assessment` | Live content needing inspection | Do not send |
 | `procedures` | Actions that need an approved procedure | Block |
 | `verifyProviderEvidence` | Optional | Callbacks are refused |
+| `privacy` | Optional | No notice facet; a selected notice stays pending or failed at Privacy |
 | `deliver` | Optional | Events stay in the outbox |
 | `diagnostics` | Optional | Sending is unaffected |
 
@@ -480,6 +483,7 @@ interface MailerService<E> {
   pruneQuota(ctx: E): Promise<number>
   rotateEncryptionKeys(ctx: E, limit?: number, reason?: string): Promise<{ rotated: number; remaining: boolean }>
 
+  readonly privacy?: PrivacyBinding.PrivacyNoticePort  // §4.9
   readonly tasks: readonly { name: string; every: number; run(ctx: E): Promise<void> }[]
   shutdown(): Promise<void>
 }
@@ -615,6 +619,54 @@ interface MailerEvent {
 
 Events are written with the state they describe and delivered at least once by `relay`. Deduplicate on installation, scope and event id; order by revision within a stream; there is no global order. Fill gaps by querying. Events carry no addresses, subject, content, destination digest, credentials or provider text. Delivery is retried until custody or an authorised preservation decision. A Message Queue host implements `deliver` with that capability's source handoff; the outbox stays Mailer's.
 
+### 4.9 Privacy notice binding
+
+Direct mail is an optional channel that Privacy may select for its notices. Mailer is the provider: the binding projects Privacy's notice port onto `submitMail` and `getDispatch`. It adds no template, recipient directory or routing, and Mailer has no dependency on Privacy.
+
+```ts
+interface MailerPrivacyBinding<E> {
+  context(c: PrivacyBinding.Authority): Promise<E | undefined>        // re-established caller; the value passed in is not a credential
+  prepare(c: PrivacyBinding.Authority, x: PrivacyBinding.NoticeIntent):
+    Promise<Omit<MailInstruction, 'idempotencyKey'> | undefined>      // from designated source, contact and template owners
+}
+```
+
+A host supplies it as `privacy` on the composition, and the service then has `privacy: PrivacyBinding.PrivacyNoticePort`; without it the facet is absent. For each call the binding checks the registered caller or workload, purpose, scope, resource, revision and expiry. `prepare` returns the authoritative address, approved sender, approved content and locale, purpose, source and expiry, never an address taken from a client. `NoticeIntent.key` is the idempotency key. A Privacy `installation` scope maps to Mailer's installation-service scope with the authority registered for the binding.
+
+```ts
+export namespace PrivacyBinding {
+  export type Identifier = string
+  export type Instant = string
+  export type Scope = { installationId: Identifier; kind: 'installation' }
+    | { installationId: Identifier; kind: 'tenant'; tenantId: Identifier; ownerGroupId: Identifier }
+  export type SourceRef = { owner: string; type: string; id: Identifier; scope: Scope; revision?: string }
+  export type Authority = { scope: Scope; controller: SourceRef; actor: SourceRef;
+    purpose: string; assurance?: SourceRef; correlationId: Identifier; deadline: Instant;
+    kind: 'person'|'representative'|'guest'|'workload'|'public-intake'; proof?: SourceRef }
+  export type ExternalResult<T> = { status:'verified'; value:T; source:SourceRef;
+    observedAt:Instant; validUntil:Instant; revision:string } |
+    { status:'refused'|'unknown'|'unavailable'; code:string }
+  export type NoticeIntent = {key:string; recipient:SourceRef; template:SourceRef; target:SourceRef; expiresAt:Instant; locale:string}
+  export type NoticeStatus = {attempt:SourceRef; state:'accepted'|'delivered'|'pending'|'failed'|'unknown'; evidence?:SourceRef}
+  export interface PrivacyNoticePort {
+    request(c:Authority, x:NoticeIntent):Promise<ExternalResult<NoticeStatus>>
+    status(c:Authority, attempt:SourceRef):Promise<ExternalResult<NoticeStatus>>
+  }
+}
+```
+
+`request` submits, or re-reads the existing dispatch under the same key; it never resends blindly. `status` reads the dispatch named by `attempt` (`owner: 'mailer'`, `type: 'dispatch'`).
+
+| Dispatch state or evidence | `NoticeStatus.state` |
+|---|---|
+| `queued`, `attempting`, `retryable` | `pending` |
+| `provider-accepted` | `accepted` |
+| Verified `reported-delivered` | `delivered`, never human receipt |
+| `provider-rejected`, `retry-exhausted`, `expired`, `cancelled`, `policy-blocked`, or a verified bounce | `failed` |
+| `outcome-unknown`, `closed-unresolved`, or disputed evidence | `unknown` |
+
+A verified result states only the observed provider fact, with the dispatch as `source`, its revision, and a validity limit. Denial is `refused`, a missing dependency `unavailable` and an unestablished effect `unknown`; an expired, incomplete or contradictory result never supports a positive use. Live use needs the same provider, suppression, transfer, retention and privacy constraints as any live send.
+
 ## 5. Permissions
 
 Names are `mailer:<action>`. `MAILER_PERMISSIONS` exports the registration definitions for Authorisation.
@@ -694,6 +746,7 @@ Everything works without screens or HTTP.
 | Cryptographic | Protected state uses its reviewed profiles where they apply | It publishes no keyed digest operation; identity digests use HMAC-SHA-256 |
 | Audit | Gives assertions; receives custody status | Mailer port; adapter maps Audit intake receipts and definitions |
 | Privacy, Legal Compliance | Consumes send and disposition constraints | Their published facets do not cover Mailer; live use and disposal blocked until compatible |
+| Privacy (notices) | Provides `PrivacyNoticePort`; receives notice intent and source-prepared mail | Optional channel; target only ([§4.9](#49-privacy-notice-binding)) |
 | Content Security | Gives exact bytes; receives assessment | No published contract; affected live content blocked |
 | Message Queue | Gives events | Optional; `deliver` adapter over its source handoff |
 | Scheduler | Runs `tasks` | Its published facet does not cover Mailer; a host worker satisfies `tasks` |
@@ -964,34 +1017,3 @@ Codes: `MAIL_ALLOWED`, `MAIL_AUDIT_REQUIRED`, `MAIL_BLOCKED`, `MAIL_CAPACITY`, `
 - **Cancellation and pause do not unsend.**
 - **Erasure does not reach providers or backups.** Their owners act separately.
 - **The keys are yours.** Losing the encryption key loses the payloads; changing the identity key breaks deduplication and suppression.
-
-
-## Privacy selected direct notice binding (target, additive)
-
-Direct mail is an optional selected channel. The owner-provided adapter projects notice-intake onto Mailer v2 submitMail/getDispatch; it binds a qualified recipient and approved rendered content from the designated source/contact/template ports, not an arbitrary address from a client or an invented Profile directory. The adapter receives authoritative address, approved sender, locale/content reference and purpose/source/expiry through those source-owned bindings, and supplies the exact MailInstruction with the original key. No new Mailer template, recipient directory or routing engine. Match dispatch source/version and scope; queued/attempting/retryable map pending, provider-accepted maps accepted, independently adjudicated reported-delivered maps delivered (never human receipt), terminal confirmed rejection maps failed, disputed/uncertain map unknown. Return exact dispatch ref and matching evidence, re-read existing dispatch under original identity rather than blind resend. Mailer v1 remains synthetic-only. Live target mode needs qualified provider, suppression, transfer, retention and privacy constraints; no target signature authorises live mail until deployment acceptance.
-
-The following structural types are owned by this provider's public contract and need no reverse dependency on Privacy. Bind the declared facet to Privacy's matching consumer port. No context field is a credential: re-establish and check registered caller/workload, precise purpose, scope, resource, revision and expiry at the provider boundary. Reference revision is source-owned and opaque; UTC time is canonical. A verified result establishes only the observed provider fact (including verified negative states); expired, incomplete or contradictory results cannot support positive downstream use. All proposed exports are target specifications and do not claim implementation, operational acceptance or release. Existing signatures and compatibility versions remain unchanged; no alternate production fallback.
-
-```ts
-export namespace PrivacyBinding {
-  export type Identifier = string
-  export type Instant = string
-  export type Scope = { installationId: Identifier; kind: 'installation' }
-    | { installationId: Identifier; kind: 'tenant'; tenantId: Identifier; ownerGroupId: Identifier }
-  export type SourceRef = { owner: string; type: string; id: Identifier; scope: Scope; revision?: string }
-  export type Authority = { scope: Scope; controller: SourceRef; actor: SourceRef;
-    purpose: string; assurance?: SourceRef; correlationId: Identifier; deadline: Instant;
-    kind: 'person'|'representative'|'guest'|'workload'|'public-intake'; proof?: SourceRef }
-  export type ExternalResult<T> = { status:'verified'; value:T; source:SourceRef;
-    observedAt:Instant; validUntil:Instant; revision:string } |
-    { status:'refused'|'unknown'|'unavailable'; code:string }
-  export type NoticeIntent = {key:string; recipient:SourceRef; template:SourceRef; target:SourceRef; expiresAt:Instant; locale:string}
-  export type NoticeStatus = {attempt:SourceRef; state:'accepted'|'delivered'|'pending'|'failed'|'unknown'; evidence?:SourceRef}
-  export interface PrivacyNoticePort {
-    request(c:Authority, x:NoticeIntent):Promise<ExternalResult<NoticeStatus>>
-    status(c:Authority, attempt:SourceRef):Promise<ExternalResult<NoticeStatus>>
-  }
-}
-```
-
-The composed provider exposes the matching PrivacyBinding interface via its server-only `privacy` facet (or typed binding adapter for direct-source composition). Only authorised registered owner operations are admitted. Provider-specific data and receipts remain provider-owned; mapping must preserve all negative and uncertain outcomes. Independent substitutes assert exact reference/scope/identity, refusal, stale/unknown evidence and idempotency where applicable; production activation requires accepted compatible implementation and evidence.
