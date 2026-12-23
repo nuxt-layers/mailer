@@ -1,0 +1,262 @@
+{
+  "schemaVersion": "1",
+  "name": "@nuxt-layers/mailer",
+  "version": "0.1.0",
+  "classification": "platform",
+  "status": "target-contract",
+  "provides": [
+    {
+      "capability": "Mailer",
+      "contractVersion": "2",
+      "interfaces": [
+        "mail-dispatch",
+        "mail-reconciliation",
+        "transport-status",
+        "dispatch-query",
+        "transport-controls",
+        "retention-management",
+        "technical-events",
+        "reporting-projection",
+        "task-handlers",
+        "mailer-http",
+        "operator-workspace",
+        "help-resources",
+        "internationalisation-resources",
+        "error-definitions"
+      ]
+    }
+  ],
+  "requires": [
+    {
+      "capability": "Authentication",
+      "contractVersion": "1",
+      "optional": false,
+      "purpose": "Trusted principal, standing and assurance behind resolveCaller"
+    },
+    {
+      "capability": "Authorisation",
+      "contractVersion": "5",
+      "optional": false,
+      "purpose": "Access decisions behind decide"
+    },
+    {
+      "capability": "IamIntegration",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": false,
+      "purpose": "Canonical single caller and access composition; member contracts are adapted until published"
+    },
+    {
+      "capability": "Configuration",
+      "contractVersion": "2",
+      "optional": false,
+      "purpose": "Effective approved settings"
+    },
+    {
+      "capability": "Clock",
+      "contractVersion": "1",
+      "optional": false,
+      "purpose": "Current time and time assurance"
+    },
+    {
+      "capability": "ErrorNormalisation",
+      "contractVersion": "1",
+      "optional": false,
+      "purpose": "Safe projection of the error catalogue"
+    },
+    {
+      "capability": "UuidGenerator",
+      "contractVersion": "1",
+      "optional": false,
+      "purpose": "Owned identifiers"
+    },
+    {
+      "capability": "Cryptographic",
+      "contractVersion": "1",
+      "optional": false,
+      "purpose": "Reviewed protection profiles for stored state"
+    },
+    {
+      "capability": "Audit",
+      "contractVersion": "1",
+      "optional": true,
+      "purpose": "Independent evidence; compulsory for high, critical and privileged actions"
+    },
+    {
+      "capability": "Privacy",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Send and disposition constraints; compulsory for live sending and disposal"
+    },
+    {
+      "capability": "LegalCompliance",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Lawful purpose and preservation; compulsory for live sending and disposal"
+    },
+    {
+      "capability": "ContentSecurity",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Exact-content assessment where live inspection applies"
+    },
+    {
+      "capability": "Scheduler",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Runs tasks when selected as the execution provider"
+    },
+    {
+      "capability": "MessageQueue",
+      "contractVersion": "1",
+      "optional": true,
+      "purpose": "Independent custody of events"
+    },
+    {
+      "capability": "Logging",
+      "contractVersion": "1",
+      "optional": true,
+      "purpose": "External diagnostic sink"
+    },
+    {
+      "capability": "Observability",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "External telemetry"
+    },
+    {
+      "capability": "Integrations",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Provider connection management"
+    },
+    {
+      "capability": "ApiGateway",
+      "contractVersion": "1",
+      "optional": true,
+      "purpose": "Route composition when HTTP is exposed"
+    },
+    {
+      "capability": "SemanticPresentationTheme",
+      "contractVersion": "1",
+      "optional": true,
+      "purpose": "Semantic vocabulary for the operator screens"
+    },
+    {
+      "capability": "Ui",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Shared accessible components for the operator screens"
+    },
+    {
+      "capability": "Help",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Resolution of native help contributions"
+    },
+    {
+      "capability": "Localisation",
+      "contractVersion": null,
+      "contractStatus": "unpublished",
+      "optional": true,
+      "purpose": "Additional locales"
+    }
+  ],
+  "publicExports": [
+    ".",
+    "./nuxt",
+    "./operator",
+    "./tailwind.css"
+  ],
+  "ports": [
+    {
+      "port": "database",
+      "optional": false,
+      "purpose": "Scoped PostgreSQL pool, roles and keys"
+    },
+    {
+      "port": "resolveCaller",
+      "optional": false,
+      "purpose": "Trusted caller and ownership context"
+    },
+    {
+      "port": "decide",
+      "optional": false,
+      "purpose": "Current access decision"
+    },
+    {
+      "port": "settings",
+      "optional": false,
+      "purpose": "Effective settings"
+    },
+    {
+      "port": "clock",
+      "optional": false,
+      "purpose": "Time and time assurance"
+    },
+    {
+      "port": "transports",
+      "optional": false,
+      "purpose": "Approved transport routes"
+    },
+    {
+      "port": "content",
+      "optional": true,
+      "purpose": "Approved referenced content; required to send it"
+    },
+    {
+      "port": "accountability",
+      "optional": true,
+      "purpose": "Required for high, critical and privileged actions"
+    },
+    {
+      "port": "constraints",
+      "optional": true,
+      "purpose": "Required for live modes and disposal"
+    },
+    {
+      "port": "assessment",
+      "optional": true,
+      "purpose": "Required where live content inspection applies"
+    },
+    {
+      "port": "procedures",
+      "optional": true,
+      "purpose": "Required where an action needs an approved procedure"
+    },
+    {
+      "port": "liveAllowlist",
+      "optional": true,
+      "purpose": "Required in live-acceptance mode"
+    },
+    {
+      "port": "verifyProviderEvidence",
+      "optional": true,
+      "purpose": "Authenticated provider evidence"
+    },
+    {
+      "port": "deliver",
+      "optional": true,
+      "purpose": "Event custody"
+    },
+    {
+      "port": "diagnostics",
+      "optional": true,
+      "purpose": "Diagnostic sink"
+    }
+  ],
+  "integration": {
+    "composition": "composeMailer({ contractVersion: 2 })",
+    "nuxtModule": "@nuxt-layers/mailer/nuxt",
+    "mailPort": "createMailPort",
+    "migrations": "runMailerMigrations"
+  }
+}

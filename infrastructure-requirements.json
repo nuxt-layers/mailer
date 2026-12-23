@@ -7,18 +7,66 @@
       "kind": "database",
       "port": "database",
       "contract": "CONTRACT.md",
-      "compatibility": "PostgreSQL with transactions, scoped roles, RLS and atomic outbox; Desktop application-postgresql DB-01",
+      "compatibility": "PostgreSQL with transactions, separate migration and least-privilege runtime roles, row-level security and atomic outbox; Desktop application-postgresql under DB-01",
       "optional": false,
-      "failureBehavior": "Refuse composition or affected operations; never substitute volatile state."
+      "failureBehavior": "Refuse composition or the affected operations; never substitute volatile state."
     },
     {
       "id": "outbound-transport",
       "kind": "mail-transport",
-      "port": "transport",
+      "port": "transports",
       "contract": "CONTRACT.md",
-      "compatibility": "Approved provider-neutral SMTP/API transport; current candidate Desktop synthetic SMTP ML-01 only. Future separately authorised live reference: Zoho CPaaS, port 587 mandatory STARTTLS, isolated credentials and recipient restriction for acceptance; actual provider compatibility and activation pending.",
+      "compatibility": "Synthetic mode: isolated Mailpit SMTP under ML-01. Live modes: approved provider with certificate-verified TLS; reference Zoho CPaaS on port 587 with mandatory STARTTLS, activation under ML-LIVE-01 only with separate authorisation.",
       "optional": false,
-      "failureBehavior": "Reject invalid configuration; preserve uncertain submission and never blindly resend."
+      "failureBehavior": "Reject invalid configuration; keep uncertain submissions and never blindly resend."
+    },
+    {
+      "id": "secret-material",
+      "kind": "secret-store",
+      "port": "database",
+      "contract": "CONTRACT.md",
+      "compatibility": "Server-only custody of separate versioned encryption keys, a stable identity key, database credentials and route credentials; none shared between synthetic and live environments",
+      "optional": false,
+      "failureBehavior": "Refuse composition or the affected route; never generate, default or log a key."
+    },
+    {
+      "id": "qualified-time",
+      "kind": "time-assurance",
+      "port": "clock",
+      "contract": "CONTRACT.md",
+      "compatibility": "UTC with an assurance assessment under UTC-01",
+      "optional": false,
+      "failureBehavior": "Block claims, expiry, retention and disposal while time is untrusted."
+    },
+    {
+      "id": "worker-execution",
+      "kind": "scheduled-execution",
+      "port": "tasks",
+      "contract": "CONTRACT.md",
+      "compatibility": "Host scheduler or worker that runs each declared task at its interval with a service context",
+      "optional": true,
+      "failureBehavior": "Keep durable work queued and report degraded readiness.",
+      "absenceBehavior": "Only direct-only compositions may omit it; durable dispatches do not progress."
+    },
+    {
+      "id": "https-ingress",
+      "kind": "https-ingress",
+      "port": "http",
+      "contract": "CONTRACT.md",
+      "compatibility": "TLS-terminated authenticated routes, request limits and a restricted provider callback path",
+      "optional": true,
+      "failureBehavior": "Refuse unauthenticated or oversized requests; accept no unverified callback.",
+      "absenceBehavior": "HTTP, the operator workspace and provider callbacks are unavailable; typed operations remain."
+    },
+    {
+      "id": "sender-domain",
+      "kind": "mail-sender-domain",
+      "port": "transports",
+      "contract": "CONTRACT.md",
+      "compatibility": "Verified sender domain with SPF, DKIM and DMARC and restricted egress to the approved regional endpoint",
+      "optional": true,
+      "failureBehavior": "Block live submission through the affected route.",
+      "absenceBehavior": "Live modes are unavailable; synthetic mode is unaffected."
     }
   ]
 }
