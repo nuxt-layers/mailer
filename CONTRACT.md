@@ -139,7 +139,12 @@ declare function createConfigurationSettingsPort(options: {
   resolveScopeEffective: ConfigurationResolver         // Configuration's published server operation
   callerFor(scope: MailerScope): Promise<unknown>
 }): MailerSettingsPort
-declare const MAILER_SETTINGS: readonly MailerSettingDeclaration[]  // key, schema, scopes, sensitivity, risk, default
+type MailerSettingKey = `mailer.${string}`             // the keys in the table below
+interface MailerSettingDeclaration {
+  key: MailerSettingKey; version: number; schema: unknown /* Zod */; scopes: readonly ('platform' | 'tenant' | 'group')[]
+  sensitivity: 'organisational'; risk: 'routine' | 'high' | 'critical'; default?: unknown
+}
+declare const MAILER_SETTINGS: readonly MailerSettingDeclaration[]
 ```
 
 Precedence: installation floors and ceilings, then the tenant or installation-service policy, then an approved group or source policy, then route and purpose constraints. A narrower scope may tighten a limit and never loosen one. Callers cannot override settings. All values used by one operation must come from one scope and revision. A missing required value, an unavailable value or a mixed revision blocks the operation (`mailer.policy_unavailable`). Changes apply to new admissions and are re-evaluated at claim time; they never lower a dispatch's risk or extend its expiry or retry budget.
@@ -328,6 +333,7 @@ These ports are defined by Mailer as their consumer. Audit, Privacy, Legal Compl
 interface MailerAccountabilityPort {
   record(assertion: MailerAuditAssertion): Promise<{ custody: 'accepted' | 'refused' | 'uncertain' | 'unavailable' }>
 }
+type MailerAuditType = `mailer.${string}`              // the audit types in §7.3
 interface MailerAuditAssertion {
   eventId: Uuid; type: MailerAuditType; version: 1; action: string
   phase: 'intent' | 'outcome'; outcome: 'succeeded' | 'rejected' | 'failed' | 'unknown'
@@ -357,14 +363,14 @@ Only `custody: 'accepted'` satisfies a compulsory intent receipt. An intent rece
 
 ```ts
 type EvidenceKind = 'provider-accepted' | 'provider-rejected' | 'reported-delivered' | 'bounced' | 'complained'
-verifyProviderEvidence?(input: { route: string; headers: Readonly<Record<string, string>>; body: Uint8Array }):
+type MailerEvidenceVerifier = (input: { route: string; headers: Readonly<Record<string, string>>; body: Uint8Array }) =>
   Promise<{ scope: MailerScope; dispatchId: Uuid; attempt: number; providerEventId: string
             kind: EvidenceKind; permanent?: boolean; sourceAt?: string } | undefined>
+interface MailerDiagnostic { code: string; severity: 'info' | 'warning' | 'error' | 'critical'; fields: Readonly<Record<string, string | number>> }
 deliver?(event: MailerEvent): Promise<boolean>         // true only after independent durable custody
-diagnostics?(record: { code: string; severity: 'info' | 'warning' | 'error' | 'critical'; fields: Readonly<Record<string, string | number>> }): void
 ```
 
-`MailerEvidenceVerifier` is the type of `verifyProviderEvidence`, and `MailerDiagnostic` the parameter of `diagnostics`. The verifier authenticates exact raw bytes before parsing claims and returns nothing it cannot prove. `createSignedEvidenceVerifier` ([§8.3](#83-signed-evidence-bridge)) serves an already authenticated adapter; it is not a provider webhook.
+The verifier authenticates exact raw bytes before parsing claims and returns nothing it cannot prove. `createSignedEvidenceVerifier` ([§8.3](#83-signed-evidence-bridge)) serves an already authenticated adapter; it is not a provider webhook.
 
 ### 3.8 Database and keys
 
@@ -825,13 +831,92 @@ Composition refuses `NODE_ENV=production` and any non-synthetic transport (`MAIL
 
 ### 8.2 Types and ports
 
-The exported types are `State` (version 2 states without `closed-unresolved`), `Caller`, `Instruction`, `Dispatch`, `Event`, `Result`, `Store`, `Policy`, `Ports`, `ControlKind`, `ControlState`, `ControlAssertion`, `EvidenceKind`, `VerifiedProviderEvidence`, `ProviderEvidence`, `Risk`, `Limits`, `RetentionDecision`, `RetentionResult`, `CircuitStatus`, `HoldStatus`, `DeliveryMode`, `IamPrincipal` and `IamResource`, as declared by the 0.1.0 package declarations, which version 2 releases must keep assignable.
+The version 1 types are exported as follows, and version 2 releases must keep them assignable. `State` is the version 2 `DispatchState` without `closed-unresolved`. `IamPrincipal` is `{ principalId: string; kind: 'person' | 'service'; standing: string; assurance: { level: 'aal1' | 'aal2'; phishingResistant: boolean } }` and `IamResource` is `{ type: string; id: string; owningGroupId: string; creatorPrincipalId?: string | null; attributes?: Readonly<Record<string, string | number | boolean | null>> }`.
 
 ```ts
 interface Caller { tenantId: string; subjectId: string | null; assurance: unknown }
 interface Instruction { sender: string; recipient: string; subject: string; payloadRef: string; purpose: string; source: string; idempotencyKey: string; expiresAt: number }
-interface Policy { route: string; version: string; maxAttempts: number; backoffMs: number; risk: 'routine' | 'high' | 'critical'; approvedUntil: number; retentionMs: number; limits: { admissionsPerMinute: number; attemptsPerMinute: number; maxParallel: number; failureThreshold: number; cooldownMs: number }; allowDirect?: boolean }
-interface Event { id: string; tenant: string; dispatchId: string; revision: number; stream: 'dispatch' | 'provider-evidence'; state: State; at: number; attempt: number; route?: string; policyVersion?: string; evidence?: ProviderEvidence; schemaVersion: 1 }
+type DeliveryMode = 'durable' | 'direct'
+interface Dispatch { deliveryMode: DeliveryMode; approvedUntil: number; retentionUntil: number; risk: Risk; limits: Limits; id: string; tenant: string; instruction: Instruction; revision: number; state: State; attempts: number; nextAt: number; route?: string; providerRef?: string; policyVersion?: string }
+type Risk = 'routine' | 'high' | 'critical'
+interface Limits {
+  admissionsPerMinute: number; attemptsPerMinute: number; maxParallel: number
+  failureThreshold: number; cooldownMs: number
+}
+interface Policy {
+  route: string; version: string; maxAttempts: number; backoffMs: number
+  risk: Risk; approvedUntil: number; retentionMs: number; limits: Limits; allowDirect?: boolean
+}
+type EvidenceKind = 'provider-accepted' | 'provider-rejected' | 'reported-delivered' | 'bounced' | 'complained'
+interface VerifiedProviderEvidence {
+  tenantId: string; dispatchId: string; route: string; attempt: number
+  providerEventId: string; kind: EvidenceKind; sourceAt?: number
+}
+interface ProviderEvidence {
+  id: string; dispatchId: string; route: string; attempt: number; kind: EvidenceKind
+  revision: number; sourceAt?: number; observedAt: number
+  verification: 'verified-by-host-port'
+}
+interface Event {
+  id: string; tenant: string; dispatchId: string; revision: number
+  stream: 'dispatch' | 'provider-evidence'
+  state: State; at: number; attempt: number; route?: string; policyVersion?: string
+  evidence?: ProviderEvidence; schemaVersion: 1
+}
+type Result = { kind: 'accepted'; reference: string } | { kind: 'rejected' | 'retryable' | 'unknown' | 'blocked' }
+type ControlKind = 'route' | 'recipient'
+interface ControlState { revision: number; blocked: boolean }
+interface ControlAssertion { tenantId: string; subjectId: string; action: string; resource: string; reason: string; expectedRevision: number; at: number }
+interface RetentionDecision { allowed: boolean; hold: boolean; version: string; validUntil: number }
+interface RetentionResult { state: 'erased' | 'held' | 'pending' | 'not-due' | 'blocked'; id: string }
+interface CircuitStatus { failures: number; openUntil: number }
+interface HoldStatus { revision: number; held: boolean }
+interface Store {
+  // Atomic unique tenant/idempotency insert with event; mismatched instruction must reject.
+  insert(record: Dispatch, event: Event): Promise<Dispatch>
+  get(tenant: string, id: string): Promise<Dispatch | undefined>
+  // Compare-and-swap record and append event atomically; false on conflict.
+  transition(previous: Dispatch, next: Dispatch, event: Event): Promise<boolean>
+  list(tenant: string, limit: number, failures: boolean): Promise<Dispatch[]>
+  history(tenant: string, id: string): Promise<Event[]>
+  due(tenant: string, now: number, limit: number): Promise<Dispatch[]>
+  getControl(tenant: string, kind: ControlKind, target: string): Promise<ControlState>
+  changeControl(tenant: string, kind: ControlKind, target: string, expectedRevision: number, blocked: boolean, assertion: ControlAssertion): Promise<ControlState>
+  pendingEvents(tenant: string, limit: number): Promise<Event[]>
+  acknowledgeEvent(tenant: string, id: string): Promise<void>
+  recordEvidence(evidence: VerifiedProviderEvidence, observedAt: number): Promise<ProviderEvidence>
+  getEvidence(tenant: string, dispatchId: string): Promise<ProviderEvidence[]>
+  getHold(tenant: string, id: string): Promise<HoldStatus>
+  changeHold(tenant: string, id: string, expected: number, held: boolean, assertion: ControlAssertion): Promise<HoldStatus>
+  retentionDue(tenant: string, now: number, limit: number): Promise<Dispatch[]>
+  erase(tenant: string, id: string, expected: number, now: number, early: boolean, assertion: ControlAssertion, validUntil: number): Promise<RetentionResult>
+  rotateKeys(tenant: string, limit: number): Promise<{ rotated: number; remaining: boolean }>
+  circuit(tenant: string, route: string): Promise<CircuitStatus>
+  pruneQuota(tenant: string, now: number): Promise<number>
+  getErasure(tenant: string,id: string): Promise<{ erasedAt: number } | undefined>
+  evidenceOutcome(tenant: string,id: string,attempt: number): Promise<Result>
+}
+interface Ports<E> {
+  resolveCaller(context: E): Promise<Caller | undefined>
+  decide(caller: Caller, action: string, resource: string): Promise<{ allowed: boolean; reason: string }>
+  // Must enforce sender, suppression, purpose, content approval, quotas and compulsory audit.
+  eligibility(caller: Caller, instruction: Instruction): Promise<Policy | undefined>
+  store: Store
+  now(): number
+  id(): string
+  submit(route: string, dispatch: Readonly<Dispatch>): Promise<Result>
+  // Only authenticated, correlated evidence can establish definitive non-submission.
+  reconcile(dispatch: Readonly<Dispatch>): Promise<Result>
+  // True only when the prior worker is known stopped and cannot still submit.
+  confirmQuiescent?(dispatch: Readonly<Dispatch>): Promise<boolean>
+  publish?(event: Readonly<Event>): Promise<boolean>
+  // Independent compulsory control-evidence receipt, not a diagnostic log.
+  captureControl?(assertion: Readonly<ControlAssertion>): Promise<boolean>
+  // Must authenticate provider, verify signatures and bind evidence to a known submission attempt.
+  verifyProviderEvidence?(input: unknown): Promise<VerifiedProviderEvidence | undefined>
+  // Authoritative Privacy/Legal decision at disposal time; absence, hold or stale decision blocks.
+  retentionDecision?(caller: Caller, dispatch: Readonly<Dispatch>, early: boolean): Promise<RetentionDecision | undefined>
+}
 ```
 
 | Port | Obligation |
